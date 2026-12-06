@@ -485,10 +485,16 @@ def _write_mesh_buffers(
     if cell_tags is not None:
         tags = np.asarray(cell_tags).reshape(-1)
         if tags.size and source_cells.size:
-            if tags.size == source_cells.size:
-                tag_tokens = tags
-            elif tags.size > int(source_cells.max(initial=-1)):
+            rendered_cells = int(source_cells.size)
+            # Exterior shells (tets in particular) map each rendered primitive to
+            # an arbitrary source cell: prefer the indexed mapping whenever the
+            # source-cell array can address the tag array, even when the counts
+            # happen to be equal.  Only fall back to positional assignment when
+            # indexing is impossible.
+            if tags.size > int(source_cells.max(initial=-1)):
                 tag_tokens = tags[source_cells]
+            elif tags.size == rendered_cells:
+                tag_tokens = tags
             elif tags.size == n_vertices:
                 tag_tokens = tags[source_cells]
 

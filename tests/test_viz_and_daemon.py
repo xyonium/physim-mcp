@@ -1287,6 +1287,15 @@ def test_frontend_interaction_lifecycle_and_planar_contracts():
     ):
         assert token in charts, f"charts.ts is missing {token}"
     assert ".innerHTML" not in charts, "charts.ts must build DOM with textContent"
+    line_chart = charts[
+        charts.index("export function renderLineChart") : charts.index(
+            "// Interactive sweep / Pareto chart engine"
+        )
+    ]
+    for token in ('"wheel"', '"dblclick"', '"pointerdown"', "createChartToolbar", "renderInspectCard"):
+        assert token in line_chart, f"renderLineChart is missing {token}"
+    assert "heatmapRows" in charts
+    assert "numericValue(row[second]) !== null" in charts
 
     scene = (frontend / "scene.ts").read_text(encoding="utf-8")
     assert "layerFramePosition" in scene
@@ -1329,3 +1338,51 @@ def test_cad_artifacts_are_listed_and_served(project_dir: Path):
         assert response.status_code == 200
         assert "text/plain" in response.headers["content-type"]
         assert marker in response.text
+
+
+def test_tetrahedral_exterior_tags_follow_source_cells(tmp_path: Path):
+    from physim_mcp.viz import bundler as bundler_module
+
+    project_dir = tmp_path / "tet-tags" / PROJECT_ID
+    _write_project(project_dir, last_run_id="run_tets")
+    points = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ]
+    )
+    cells = np.array([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=np.int32)
+    tags = np.array([7, 11], dtype=np.int32)
+    run_dir = project_dir / "runs" / "run_tets"
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": cells,
+                "cell_tags": tags,
+                "cell_type": "tetrahedron",
+                "fields": {"T": _transient_frames(len(points), frames=1)},
+            }
+        ],
+        times=[0.0],
+    )
+    _write_manifest(run_dir, mode="steady")
+
+    bundle, _ = build_viz_bundle(project_dir, "run_tets")
+    mesh = bundle.meshes["whole_domain"]
+    assert mesh.cell_tags is not None
+    stored = np.fromfile(mesh.cell_tags, dtype="<u4")
+    faces, sources = bundler_module._exterior_triangles(cells)
+    expected = tags.astype("<u4")[sources]
+    # The two-tet shell has a non-identity face->source-cell mapping, and the
+    # tag buffer must follow that mapping (never a positional 2-entry array).
+    assert len(faces) == mesh.n_cells == stored.size
+    assert stored.tolist() == expected.tolist()
+    assert set(stored.tolist()) == {7, 11}
+    assert stored.size > tags.size

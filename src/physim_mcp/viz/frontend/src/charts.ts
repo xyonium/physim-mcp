@@ -229,28 +229,6 @@ function drawAxes(
   return { x, y };
 }
 
-function createPlot(
-  host: HTMLElement,
-  options: {
-    xDomain: [number, number];
-    yDomain: [number, number];
-    xLabel: string;
-    yLabel: string;
-    height?: number;
-    title?: string;
-  },
-): PlotFrame {
-  host.replaceChildren();
-  const canvas = createCanvas(host, options.title, options.height ?? 280);
-  const axes = drawAxes(canvas, options.xDomain, options.yDomain, options.xLabel, options.yLabel);
-  return {
-    ...canvas,
-    ...axes,
-    xDomain: options.xDomain,
-    yDomain: options.yDomain,
-  };
-}
-
 function seriesLines(frame: PlotFrame, series: SeriesRecord[]): void {
   series.forEach((item, index) => {
     if (item.x.length < 2) return;
@@ -303,6 +281,64 @@ function placeholder(message: string): HTMLElement {
   return element;
 }
 
+function createChartToolbar(host: HTMLElement, onReset: () => void): void {
+  const toolbar = document.createElement("div");
+  toolbar.className = "chart-toolbar";
+  const hint = document.createElement("span");
+  hint.className = "chart-hint";
+  hint.textContent = "Wheel zooms · drag pans · click inspects · double-click resets";
+  const resetButton = document.createElement("button");
+  resetButton.type = "button";
+  resetButton.className = "chart-reset";
+  resetButton.textContent = "Reset view";
+  resetButton.addEventListener("click", onReset);
+  toolbar.append(hint, resetButton);
+  host.appendChild(toolbar);
+}
+
+interface InspectCardOptions {
+  title: string;
+  badge: string;
+  accent?: boolean;
+  details: Array<[string, string]>;
+  onClear: () => void;
+}
+
+function renderInspectCard(container: HTMLElement, options: InspectCardOptions | null): void {
+  container.replaceChildren();
+  if (!options) {
+    container.hidden = true;
+    return;
+  }
+  const head = document.createElement("div");
+  head.className = "chart-inspect-head";
+  const title = document.createElement("span");
+  title.className = "chart-inspect-title";
+  title.textContent = options.title;
+  const badge = document.createElement("span");
+  badge.className = `chart-inspect-badge${options.accent ? " accent" : ""}`;
+  badge.textContent = options.badge;
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "chart-inspect-clear";
+  clear.textContent = "Clear";
+  clear.addEventListener("click", options.onClear);
+  head.append(title, badge, clear);
+  const grid = document.createElement("div");
+  grid.className = "chart-inspect-grid";
+  for (const [label, value] of options.details) {
+    const keyElement = document.createElement("span");
+    keyElement.className = "inspect-key";
+    keyElement.textContent = label;
+    const valueElement = document.createElement("span");
+    valueElement.className = "inspect-value";
+    valueElement.textContent = value;
+    grid.append(keyElement, valueElement);
+  }
+  container.append(head, grid);
+  container.hidden = false;
+}
+
 function appendTooltipRow(container: HTMLElement, label: string, value: string): void {
   const row = document.createElement("div");
   row.className = "tooltip-row";
@@ -317,77 +353,261 @@ function appendTooltipRow(container: HTMLElement, label: string, value: string):
 // ---------------------------------------------------------------------------
 // Observable time-series chart
 // ---------------------------------------------------------------------------
-/** Interactive multi-series line chart (observable time series). */
+/** Fully interactive multi-series line chart (observable time series). */
 export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): void {
   const scalar = allSeries.filter(
     (item) => !item.name.includes(" vs ") && !item.name.includes("along sweep"),
   );
   const series = (scalar.length ? scalar : allSeries).slice(0, 5);
   host.replaceChildren();
-  if (!series.length) {
+  if (!series.length || !series.some((item) => item.x.length)) {
     host.appendChild(placeholder("No scalar observables were recorded for this run."));
     return;
   }
   const xLabel = series[0].x_label || "sample";
   const yLabel = series[0].units || series[0].y_label || "value";
-  const frame = createPlot(host, {
-    xDomain: withDomain(series.flatMap((item) => item.x)),
-    yDomain: withDomain(series.flatMap((item) => item.y)),
-    xLabel,
-    yLabel,
-    height: 300,
-    title: "Time-series observables",
-  });
-  seriesLines(frame, series);
+  const initialX = withDomain(series.flatMap((item) => item.x));
+  const initialY = withDomain(series.flatMap((item) => item.y));
+  let xDomain: [number, number] = [initialX[0], initialX[1]];
+  let yDomain: [number, number] = [initialY[0], initialY[1]];
+  let axes: Axes = { x: () => 0, y: () => 0 };
 
-  const crosshair = svgElement("line", {
-    y1: 0,
-    y2: frame.innerHeight,
-    class: "chart-crosshair",
-  });
-  crosshair.style.display = "none";
-  frame.plot.appendChild(crosshair);
+  const canvas = createCanvas(host, "Time-series observables", 320);
+  createChartToolbar(host, () => resetView());
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
   tooltip.hidden = true;
   host.appendChild(tooltip);
-  const surface = svgElement("rect", {
-    x: 0,
-    y: 0,
-    width: frame.innerWidth,
-    height: frame.innerHeight,
-    fill: "transparent",
-  });
-  frame.plot.appendChild(surface);
-  surface.addEventListener("pointermove", (event) => {
-    const rect = frame.svg.getBoundingClientRect();
-    const svgX = ((event.clientX - rect.left) / rect.width) * frame.width - frame.left;
-    const ratio = Math.min(Math.max(svgX / frame.innerWidth, 0), 1);
-    const targetX = frame.xDomain[0] + ratio * (frame.xDomain[1] - frame.xDomain[0]);
-    const primary = series[0];
-    const index = nearestIndex(primary.x, targetX);
-    const xValue = primary.x[index];
-    crosshair.setAttribute("x1", String(frame.x(xValue)));
-    crosshair.setAttribute("x2", String(frame.x(xValue)));
+  const inspect = document.createElement("div");
+  inspect.className = "chart-inspect";
+  inspect.hidden = true;
+  host.appendChild(inspect);
+
+  let crosshair: SVGLineElement | null = null;
+  let hoveredDataX: number | null = null;
+  let pinned: { xValue: number } | null = null;
+  let dragging = false;
+  let dragMoved = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragDomains: { x: [number, number]; y: [number, number] } | null = null;
+
+  function frame(): PlotFrame {
+    return { ...canvas, ...axes, xDomain, yDomain };
+  }
+
+  function nearestSample(dataX: number): number {
+    const primary = series.find((item) => item.x.length) ?? series[0];
+    if (!primary.x.length) return dataX;
+    return primary.x[nearestIndex(primary.x, dataX)];
+  }
+
+  function renderInspection(): void {
+    if (!pinned) {
+      renderInspectCard(inspect, null);
+      return;
+    }
+    const details: Array<[string, string]> = [["Sample", formatNumber(pinned.xValue)]];
+    for (const item of series) {
+      details.push([
+        item.name,
+        formatNumber(item.y[nearestIndex(item.x, pinned.xValue)]),
+      ]);
+    }
+    renderInspectCard(inspect, {
+      title: `Signal sample · ${xLabel} = ${formatNumber(pinned.xValue)}`,
+      badge: "signal sample",
+      details,
+      onClear: () => {
+        pinned = null;
+        renderInspection();
+      },
+    });
+  }
+
+  function updateCrosshair(): void {
+    if (!crosshair) return;
+    if (hoveredDataX === null) {
+      crosshair.style.display = "none";
+      return;
+    }
+    const position = axes.x(hoveredDataX);
+    crosshair.setAttribute("x1", String(position));
+    crosshair.setAttribute("x2", String(position));
     crosshair.style.display = "";
+  }
+
+  function showTooltip(event: PointerEvent, xValue: number): void {
     tooltip.replaceChildren();
     const heading = document.createElement("div");
     heading.className = "tooltip-heading";
-    heading.textContent = formatNumber(xValue);
+    heading.textContent = `${xLabel} = ${formatNumber(xValue)}`;
     tooltip.appendChild(heading);
     for (const item of series) {
-      const itemIndex = nearestIndex(item.x, xValue);
-      appendTooltipRow(tooltip, item.name, formatNumber(item.y[itemIndex]));
+      appendTooltipRow(
+        tooltip,
+        item.name,
+        formatNumber(item.y[nearestIndex(item.x, xValue)]),
+      );
     }
     tooltip.hidden = false;
     const hostRect = host.getBoundingClientRect();
-    tooltip.style.left = `${Math.min(event.clientX - hostRect.left + 14, host.clientWidth - 220)}px`;
-    tooltip.style.top = `${event.clientY - hostRect.top + 12}px`;
-  });
-  surface.addEventListener("pointerleave", () => {
-    crosshair.style.display = "none";
+    tooltip.style.left = `${Math.max(
+      0,
+      Math.min(event.clientX - hostRect.left + 14, host.clientWidth - 230),
+    )}px`;
+    tooltip.style.top = `${Math.max(event.clientY - hostRect.top + 12, 0)}px`;
+  }
+
+  interface LocalPoint {
+    px: number;
+    py: number;
+    dataX: number;
+    dataY: number;
+  }
+
+  function localPointer(event: PointerEvent | WheelEvent): LocalPoint | null {
+    const rect = canvas.svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const svgX = ((event.clientX - rect.left) / rect.width) * canvas.width;
+    const svgY = ((event.clientY - rect.top) / rect.height) * canvas.height;
+    const px = svgX - canvas.left;
+    const py = svgY - canvas.top;
+    if (
+      px < -4 ||
+      py < -4 ||
+      px > canvas.innerWidth + 4 ||
+      py > canvas.innerHeight + 4
+    ) {
+      return null;
+    }
+    return {
+      px,
+      py,
+      dataX: xDomain[0] + (px / canvas.innerWidth) * (xDomain[1] - xDomain[0]),
+      dataY: yDomain[1] - (py / canvas.innerHeight) * (yDomain[1] - yDomain[0]),
+    };
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (dragging) return;
+    const point = localPointer(event);
+    if (!point) {
+      hoveredDataX = null;
+      tooltip.hidden = true;
+      updateCrosshair();
+      return;
+    }
+    const xValue = nearestSample(point.dataX);
+    hoveredDataX = xValue;
+    updateCrosshair();
+    showTooltip(event, xValue);
+  }
+
+  function onPointerLeave(): void {
+    if (dragging) return;
+    hoveredDataX = null;
     tooltip.hidden = true;
-  });
+    updateCrosshair();
+  }
+
+  function onWheel(event: WheelEvent): void {
+    event.preventDefault();
+    const point = localPointer(event);
+    if (!point) return;
+    const factor = event.deltaY > 0 ? 1.3 : 0.77;
+    xDomain = zoomDomain(xDomain, point.dataX, factor);
+    yDomain = zoomDomain(yDomain, point.dataY, factor);
+    hoveredDataX = null;
+    tooltip.hidden = true;
+    draw();
+  }
+
+  function onPointerDown(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    dragging = true;
+    dragMoved = false;
+    dragStartX = event.clientX;
+    dragStartY = event.clientY;
+    dragDomains = { x: [xDomain[0], xDomain[1]], y: [yDomain[0], yDomain[1]] };
+    hoveredDataX = null;
+    tooltip.hidden = true;
+
+    const onMove = (moveEvent: PointerEvent): void => {
+      if (!dragDomains) return;
+      const deltaX = moveEvent.clientX - dragStartX;
+      const deltaY = moveEvent.clientY - dragStartY;
+      if (!dragMoved && Math.hypot(deltaX, deltaY) < 4) return;
+      dragMoved = true;
+      const rect = canvas.svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const plotHeight = rect.height * (canvas.innerHeight / canvas.height);
+      const xSpan = dragDomains.x[1] - dragDomains.x[0];
+      const ySpan = dragDomains.y[1] - dragDomains.y[0];
+      xDomain = [
+        dragDomains.x[0] - (deltaX / rect.width) * xSpan,
+        dragDomains.x[1] - (deltaX / rect.width) * xSpan,
+      ];
+      yDomain = [
+        dragDomains.y[0] + (deltaY / (plotHeight || 1)) * ySpan,
+        dragDomains.y[1] + (deltaY / (plotHeight || 1)) * ySpan,
+      ];
+      draw();
+    };
+    const onUp = (upEvent: PointerEvent): void => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      dragging = false;
+      if (!dragMoved) {
+        const point = localPointer(upEvent);
+        if (point) {
+          pinned = { xValue: nearestSample(point.dataX) };
+          renderInspection();
+        }
+      }
+      dragDomains = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetView(): void {
+    xDomain = [initialX[0], initialX[1]];
+    yDomain = [initialY[0], initialY[1]];
+    hoveredDataX = null;
+    tooltip.hidden = true;
+    draw();
+  }
+
+  function draw(): void {
+    canvas.plot.replaceChildren();
+    axes = drawAxes(canvas, xDomain, yDomain, xLabel, yLabel);
+    seriesLines(frame(), series);
+    crosshair = svgElement("line", {
+      y1: 0,
+      y2: canvas.innerHeight,
+      class: "chart-crosshair",
+    });
+    crosshair.style.display = "none";
+    canvas.plot.appendChild(crosshair);
+    const overlay = svgElement("rect", {
+      x: 0,
+      y: 0,
+      width: canvas.innerWidth,
+      height: canvas.innerHeight,
+      fill: "transparent",
+      class: "chart-overlay",
+    });
+    canvas.plot.appendChild(overlay);
+    overlay.addEventListener("pointermove", onPointerMove);
+    overlay.addEventListener("pointerleave", onPointerLeave);
+    overlay.addEventListener("pointerdown", onPointerDown);
+    overlay.addEventListener("wheel", onWheel, { passive: false });
+    overlay.addEventListener("dblclick", resetView);
+    updateCrosshair();
+  }
+
+  draw();
   addLegend(host, series.map((item) => item.name));
 }
 
@@ -482,17 +702,7 @@ function renderInteractiveChart(spec: InteractiveChartSpec): void {
   let dragStartY = 0;
   let dragDomains: { x: [number, number]; y: [number, number] } | null = null;
 
-  const toolbar = document.createElement("div");
-  toolbar.className = "chart-toolbar";
-  const hint = document.createElement("span");
-  hint.className = "chart-hint";
-  hint.textContent = "Wheel zooms · drag pans · click inspects · double-click resets";
-  const resetButton = document.createElement("button");
-  resetButton.type = "button";
-  resetButton.className = "chart-reset";
-  resetButton.textContent = "Reset view";
-  toolbar.append(hint, resetButton);
-  host.appendChild(toolbar);
+  createChartToolbar(host, () => resetView());
 
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
@@ -516,42 +726,22 @@ function renderInteractiveChart(spec: InteractiveChartSpec): void {
   }
 
   function renderInspect(datum: ChartDatum | null): void {
-    inspect.replaceChildren();
-    if (!datum) {
-      inspect.hidden = true;
-      return;
-    }
-    const head = document.createElement("div");
-    head.className = "chart-inspect-head";
-    const title = document.createElement("span");
-    title.className = "chart-inspect-title";
-    title.textContent = datum.title;
-    const badge = document.createElement("span");
-    badge.className = `chart-inspect-badge${datum.accent ? " accent" : ""}`;
-    badge.textContent = datum.accent ? "Pareto-optimal" : "design point";
-    const clear = document.createElement("button");
-    clear.type = "button";
-    clear.className = "chart-inspect-clear";
-    clear.textContent = "Clear";
-    clear.addEventListener("click", () => {
-      pinnedKey = null;
-      renderInspect(null);
-      applyHighlight();
-    });
-    head.append(title, badge, clear);
-    const grid = document.createElement("div");
-    grid.className = "chart-inspect-grid";
-    for (const [label, value] of datum.details) {
-      const keyElement = document.createElement("span");
-      keyElement.className = "inspect-key";
-      keyElement.textContent = label;
-      const valueElement = document.createElement("span");
-      valueElement.className = "inspect-value";
-      valueElement.textContent = value;
-      grid.append(keyElement, valueElement);
-    }
-    inspect.append(head, grid);
-    inspect.hidden = false;
+    renderInspectCard(
+      inspect,
+      datum
+        ? {
+            title: datum.title,
+            badge: datum.accent ? "Pareto-optimal" : "design point",
+            accent: datum.accent,
+            details: datum.details,
+            onClear: () => {
+              pinnedKey = null;
+              renderInspect(null);
+              applyHighlight();
+            },
+          }
+        : null,
+    );
   }
 
   function showTooltip(datum: ChartDatum, event: PointerEvent): void {
@@ -810,7 +1000,6 @@ function renderInteractiveChart(spec: InteractiveChartSpec): void {
     applyHighlight();
   }
 
-  resetButton.addEventListener("click", resetView);
   draw();
   addLegend(host, spec.legend);
 }
@@ -909,30 +1098,36 @@ export function renderSweepPanel(host: HTMLElement, bundle: BundlePayload): bool
       .filter((value) => Number.isFinite(value)),
   );
 
-  const uniqueFirst = [
-    ...new Set(finiteRows.map((row) => numericValue(row[parameter]) as number)),
-  ].sort((first, second) => first - second);
   const second = parameters[1];
+  // A 2-D heatmap is only valid where *both* swept parameters are finite; a
+  // null/non-finite second axis must never be coerced to 0 by JS arithmetic.
+  const heatmapRows = second
+    ? finiteRows.filter((row) => numericValue(row[second]) !== null)
+    : finiteRows;
+  const uniqueFirst = [
+    ...new Set(heatmapRows.map((row) => numericValue(row[parameter]) as number)),
+  ].sort((first, secondValue) => first - secondValue);
   const uniqueSecond = second
-    ? [...new Set(finiteRows.map((row) => numericValue(row[second]) as number))].sort(
+    ? [...new Set(heatmapRows.map((row) => numericValue(row[second]) as number))].sort(
         (first, secondValue) => first - secondValue,
       )
     : [];
   const isGrid =
     Boolean(second) &&
-    uniqueFirst.length * uniqueSecond.length === finiteRows.length &&
+    uniqueSecond.length > 0 &&
+    uniqueFirst.length * uniqueSecond.length === heatmapRows.length &&
     uniqueFirst.length <= 12 &&
     uniqueSecond.length <= 12;
 
   if (isGrid && second) {
-    const values = finiteRows.map((row) => numericValue(row[kpi]) as number);
+    const values = heatmapRows.map((row) => numericValue(row[kpi]) as number);
     const low = Math.min(...values);
     const high = Math.max(...values);
     const xSpan = uniqueFirst[uniqueFirst.length - 1] - uniqueFirst[0];
     const ySpan = uniqueSecond[uniqueSecond.length - 1] - uniqueSecond[0];
     const halfX = (xSpan / Math.max(uniqueFirst.length - 1, 1)) / 2 || Math.abs(xSpan) / 2 || 0.5;
     const halfY = (ySpan / Math.max(uniqueSecond.length - 1, 1)) / 2 || Math.abs(ySpan) / 2 || 0.5;
-    const cells: HeatCell[] = finiteRows.map((row) => {
+    const cells: HeatCell[] = heatmapRows.map((row) => {
       const index = Number(row.index);
       const xValue = numericValue(row[parameter]) as number;
       const yValue = numericValue(row[second]) as number;
