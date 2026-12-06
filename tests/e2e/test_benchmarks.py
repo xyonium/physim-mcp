@@ -463,13 +463,19 @@ _B1_EIGEN_CACHE: list[tuple[float, float]] = []
 
 
 def _b1_eigen_coefficients(*, terms: int = 300) -> list[tuple[float, float]]:
-    """Sine coefficients ``b_n`` of ``v(x,0) = -c_ss(x)`` (cached)."""
+    """Dimensionless sine coefficients ``b_n`` of ``-c_ss(x) / c_bulk`` (cached).
+
+    ``b_n = -(2 / (L c_bulk)) * int_0^L c_ss(x) sin(n pi x / L) dx``.  Keeping
+    ``b_n`` dimensionless makes the exact flux strictly linear in the imposed
+    concentration: the ``c_bulk`` factor appears once, in the flux prefactor.
+    """
     global _B1_EIGEN_CACHE
     if len(_B1_EIGEN_CACHE) < terms:
         nodes, weights = numpy.polynomial.legendre.leggauss(1024)
         xi = 0.5 * (nodes + 1.0)
         quad = 0.5 * weights
-        value = -B1_C * numpy.sinh(B1_LAMBDA * (1.0 - xi)) / math.sinh(B1_LAMBDA)
+        # c_ss(x) / c_bulk, negated (the sine coefficients of -c_ss / c_bulk).
+        value = -numpy.sinh(B1_LAMBDA * (1.0 - xi)) / math.sinh(B1_LAMBDA)
         coefficients: list[tuple[float, float]] = []
         for n in range(1, terms + 1):
             sine = numpy.sin(n * math.pi * xi)
@@ -480,24 +486,26 @@ def _b1_eigen_coefficients(*, terms: int = 300) -> list[tuple[float, float]]:
     return _B1_EIGEN_CACHE
 
 
-def _finite_slab_electrode_flux(time_s: float, *, terms: int = 300) -> float:
+def _finite_slab_electrode_flux(
+    time_s: float, *, terms: int = 300, c_inf: float = B1_C
+) -> float:
     """Exact electrode flux for the finite reacting slab (magnitude, mol/s).
 
-    ``c(0,t)=c_bulk``, ``c(L,t)=0``, ``c(x,0)=0`` and a first-order sink
-    ``-k c``.  With ``c = c_ss + sum_n b_n sin(n pi x/L) exp(-(n^2 pi^2 +
-    lam^2) t/tau)`` the flux at the electrode is
-    ``A (D/L) [c_bulk lam coth(lam) - sum_n b_n n pi exp(...)]``.
+    ``c(0,t)=c_inf``, ``c(L,t)=0``, ``c(x,0)=0`` and a first-order sink
+    ``-k c``.  With ``c = c_ss + c_inf * sum_n b_n sin(n pi x/L)
+    exp(-(n^2 pi^2 + lam^2) t/tau)`` and dimensionless ``b_n``, the flux at the
+    electrode is ``A (D/L) c_inf [lam coth(lam) - sum_n b_n n pi exp(...)]``.
     """
     flux = B1_LAMBDA / math.tanh(B1_LAMBDA)
     for mode, coefficient in _b1_eigen_coefficients(terms=terms):
         flux -= coefficient * mode * math.exp(
             -((mode * mode) + B1_LAMBDA**2) * time_s / B1_TAU
         )
-    return B1_AREA * B1_D * B1_C / B1_L * flux
+    return B1_AREA * B1_D * c_inf / B1_L * flux
 
 
-def _steady_electrode_flux() -> float:
-    return B1_AREA * B1_D * B1_C / B1_L * B1_LAMBDA / math.tanh(B1_LAMBDA)
+def _steady_electrode_flux(*, c_inf: float = B1_C) -> float:
+    return B1_AREA * B1_D * c_inf / B1_L * B1_LAMBDA / math.tanh(B1_LAMBDA)
 
 
 @pytest.mark.asyncio
@@ -511,6 +519,15 @@ async def test_e2e_benchmark_1_cottrell_1d_analytical_and_point_surface(tmp_path
     assert _finite_slab_electrode_flux(short) == pytest.approx(
         _cottrell_flux(short), rel=0.02
     )
+    # The exact flux is strictly linear in the imposed concentration: b_n is
+    # dimensionless, so no c_bulk^2 term can hide in the transient sum.
+    for time_s in (short, B1_TAU, B1_T_END):
+        assert _finite_slab_electrode_flux(
+            time_s, c_inf=2.5 * B1_C
+        ) == pytest.approx(2.5 * _finite_slab_electrode_flux(time_s), rel=1e-12)
+        assert _steady_electrode_flux(c_inf=2.5 * B1_C) == pytest.approx(
+            2.5 * _steady_electrode_flux(), rel=1e-12
+        )
 
     mcp = create_mcp_server(workspace_root=tmp_path)
     job_ids: list[str] = []

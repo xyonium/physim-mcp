@@ -763,6 +763,8 @@ class _WeakFormGenerator:
             )
 
         for law_index, rate_law, side in self._coupled_flux_laws(field):
+            if self._zero_law(rate_law):
+                continue
             expression = self._emit(
                 rate_law.expr,
                 _EmitContext(path=f"rate_laws[{law_index}].expr", side=side),
@@ -1122,6 +1124,8 @@ class _WeakFormGenerator:
                     f"{self._integral(total, measure, weight=weight)}"
                 )
             for law_index, rate_law, side in self._coupled_flux_laws(field):
+                if self._zero_law(rate_law):
+                    continue
                 expression = self._emit(
                     rate_law.expr,
                     _EmitContext(path=f"rate_laws[{law_index}].expr", side=side),

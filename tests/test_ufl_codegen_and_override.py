@@ -1398,3 +1398,33 @@ def test_zero_valued_sources_and_fluxes_are_omitted(tmp_path: Path) -> None:
     assembled.assemble()
     assert np.all(np.isfinite(assembled.array))
     assert np.linalg.norm(assembled.array) > 0.0
+
+
+def test_zero_coupled_surface_flux_is_omitted() -> None:
+    """A zero-valued ``boundary_flux`` coupled to a codim-1 species adds nothing.
+
+    The codim-1 surface residual and its conservation diagnostics consume
+    ``_coupled_flux_laws`` separately from the bulk residual, so each of those
+    loops needs the same constant-zero guard: ``0 * q * dS`` cannot be assembled.
+    """
+    spec = _two_domain_interface_spec()
+    zero_law = RateLawSpec(
+        kind="boundary_flux",
+        target_field="c_A",
+        domain_or_interface="gamma",
+        side="plus",
+        expr="0.0",
+        unit="mol/(m^2*s)",
+    )
+    with_zero = spec.model_copy(deep=True)
+    with_zero.rate_laws = [zero_law, spec.rate_laws[1]]
+    without = spec.model_copy(deep=True)
+    without.rate_laws = [spec.rate_laws[1]]
+
+    zero_source, _ = generate_weak_form_source(with_zero)
+    plain_source, _ = generate_weak_form_source(without)
+    # The generated program body is byte-identical: no surface / bulk / bulk
+    # conservation term survives from the zero law.
+    assert zero_source.split('"""', 2)[2] == plain_source.split('"""', 2)[2]
+    assert "surface_theta_flux_0" not in zero_source
+    assert "bulk_c_A_flux_0" not in zero_source

@@ -104,14 +104,20 @@ version the benchmark integrates). Writing
 $\lambda = L\sqrt{k_{\text{rxn}}/D}$:
 
 $$c_{\text{ss}}(x)=c_\infty\,\frac{\sinh\!\big(\lambda(1-x/L)\big)}{\sinh\lambda},\qquad
-c(x,t)=c_{\text{ss}}(x)+\sum_{n\ge1} b_n\sin\!\left(\frac{n\pi x}{L}\right)
+c(x,t)=c_{\text{ss}}(x)+c_\infty\sum_{n\ge1} b_n\sin\!\left(\frac{n\pi x}{L}\right)
 e^{-\lambda_n t},$$
 
-$$b_n=2\!\int_0^1\! v(\xi)\sin(n\pi\xi)\,d\xi,\qquad
-v(\xi)=-\frac{c_\infty\sinh\!\big(\lambda(1-\xi)\big)}{\sinh\lambda},$$
+$$b_n=-\frac{2}{L c_\infty}\int_0^L\! c_{\text{ss}}(x)\sin\!\left(\frac{n\pi x}{L}\right)dx
+=-2\!\int_0^1\!\frac{\sinh\!\big(\lambda(1-\xi)\big)}{\sinh\lambda}\sin(n\pi\xi)\,d\xi,$$
 
 $$J(0,t)=\frac{Dc_\infty}{L}\left[\lambda\coth\lambda
 -\sum_{n\ge1} b_n\,n\pi\,e^{-\lambda_n t}\right].$$
+
+The modal coefficients $b_n$ are **dimensionless** (they are the sine
+coefficients of $-c_{\text{ss}}/c_\infty$): the factor $c_\infty$ appears once,
+outside the transient sum, so the flux is exactly linear in the imposed
+concentration. Multiplying the $b_n$ sum by $c_\infty$ again would silently
+scale the transient part by $c_\infty^2$.
 
 For $t\ll L^2/D$ this again collapses to the Cottrell flux; for
 $t\gg L^2/D$ it collapses to the steady
@@ -197,7 +203,13 @@ $$\frac{\partial\theta}{\partial t}
 
 $$\Gamma_{\max}\frac{\partial\theta}{\partial t}
 = \Gamma_{\max}\Big(k_{\text{ads}}(T)\,c_A(1-\theta)-k_{\text{des}}(T)\,\theta\Big)
+-\Gamma_{\max}k_{\text{cat}}(T)\,\theta
 = J_{\text{uptake}} \qquad \left[\tfrac{\text{mol}}{\text{m}^2\cdot\text{s}}\right]$$
+
+(the two forms are term-for-term identical: the dimensionless equation above
+lists the same three terms in $1/\text{s}$, the molar equation multiplies each
+of them — including the surface reaction $-k_{\text{cat}}\theta$ — by
+$\Gamma_{\max}$).
 
 **Arrhenius temperature dependence** (Kelvin only — PhySim-MCP rejects
 Celsius in `exp` arguments):
