@@ -24,6 +24,7 @@ import json
 import math
 from typing import Any
 
+import pint
 import sympy
 
 from physim_mcp.schemas.artifacts import PhysicsReduction, SymbolicArtifact
@@ -259,6 +260,182 @@ def _thermal_entries(thermal: ThermalSpec) -> tuple[tuple[str, Expr, str], ...]:
     )
 
 
+class _LiteralValue:
+    """A unit-polymorphic numeric literal inside a Pint expression."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: float) -> None:
+        self.value = float(value)
+
+
+def _quantity_context(spec: ProjectSpec) -> dict[str, pint.Quantity]:
+    """Operating-point values expressed as Pint quantities with declared units.
+
+    Parameters keep their *declared* units (not the SI view) so that a mixed
+    thermal expression such as ``rho0 + 1`` in ``g/cm^3`` yields the correct
+    ``(1 + 1) g/cm^3`` instead of mixing an SI-converted parameter with an
+    unconverted literal.
+    """
+    context: dict[str, pint.Quantity] = {}
+    for parameter in spec.parameters:
+        try:
+            context[parameter.name] = PINT.Quantity(parameter.value, parameter.unit)
+        except Exception:  # invalid units are reported by validate_spec
+            continue
+    for surface_field in spec.surface_fields:
+        gamma_max = surface_field.gamma_max
+        if gamma_max is not None and gamma_max.name not in context:
+            try:
+                context[gamma_max.name] = PINT.Quantity(gamma_max.value, gamma_max.unit)
+            except Exception:  # pragma: no cover - reported by validate_spec
+                continue
+
+    operating_point = spec.operating_point
+    context.setdefault("T", PINT.Quantity(operating_point.temperature, "K"))
+    context.setdefault("t", PINT.Quantity(operating_point.time, "s"))
+    scale_unit = spec.characteristic_scales.units
+    for axis in ("x", "y", "z"):
+        raw = operating_point.values.get(axis, 0.0)
+        unit = operating_point.units.get(axis, scale_unit)
+        try:
+            context.setdefault(axis, PINT.Quantity(raw, unit))
+        except Exception:  # pragma: no cover - reported by validate_spec
+            continue
+    try:
+        raw_radius = operating_point.values.get("r", 0.0)
+        radius_unit = operating_point.units.get("r", "m")
+        context.setdefault("r", PINT.Quantity(raw_radius, radius_unit))
+    except Exception:  # pragma: no cover - reported by validate_spec
+        pass
+    context.setdefault("pi", PINT.Quantity(math.pi, "1"))
+    context.setdefault("e", PINT.Quantity(math.e, "1"))
+    return context
+
+
+def _quantity_node(
+    expr: Expr,
+    context: dict[str, pint.Quantity],
+) -> pint.Quantity | _LiteralValue | None:
+    """Recursively evaluate an Expr against Pint quantities (``None`` = unknown)."""
+    if isinstance(expr, ConstExpr):
+        return _LiteralValue(expr.value)
+    if isinstance(expr, SymbolExpr):
+        return context.get(expr.name)
+    if isinstance(expr, TraceExpr):
+        return None
+    if isinstance(expr, AddExpr):
+        values = [_quantity_node(arg, context) for arg in expr.args]
+        if any(value is None for value in values):
+            return None
+        quantities = [value for value in values if isinstance(value, pint.Quantity)]
+        literals = [value.value for value in values if isinstance(value, _LiteralValue)]
+        if not quantities:
+            return _LiteralValue(sum(literals))
+        first = quantities[0]
+        try:
+            total = PINT.Quantity(0.0, first.units)
+            for quantity in quantities:
+                total = total + quantity
+            for literal in literals:
+                total = total + PINT.Quantity(literal, first.units)
+        except Exception:  # incompatible units / offset algebra
+            return None
+        return total
+    if isinstance(expr, MulExpr):
+        values = [_quantity_node(arg, context) for arg in expr.args]
+        if any(value is None for value in values):
+            return None
+        literal_product = 1.0
+        quantity_product: pint.Quantity | None = None
+        try:
+            for value in values:
+                if isinstance(value, _LiteralValue):
+                    literal_product *= value.value
+                elif quantity_product is None:
+                    quantity_product = value
+                else:
+                    quantity_product = quantity_product * value
+            if quantity_product is None:
+                return _LiteralValue(literal_product)
+            return quantity_product * literal_product
+        except Exception:  # pragma: no cover - exotic unit algebra
+            return None
+    if isinstance(expr, PowExpr):
+        base = _quantity_node(expr.base, context)
+        exponent = _quantity_node(expr.exponent, context)
+        if base is None or exponent is None:
+            return None
+        if isinstance(exponent, _LiteralValue):
+            exponent_value = exponent.value
+        elif exponent.dimensionless:
+            exponent_value = float(exponent.to_base_units().magnitude)
+        else:
+            return None
+        try:
+            if isinstance(base, _LiteralValue):
+                return _LiteralValue(base.value**exponent_value)
+            return base**exponent_value
+        except Exception:  # pragma: no cover - exotic unit algebra
+            return None
+    if isinstance(expr, CallExpr):
+        values = [_quantity_node(arg, context) for arg in expr.args]
+        if any(value is None for value in values):
+            return None
+        if expr.func == "sqrt":
+            argument = values[0]
+            try:
+                if isinstance(argument, _LiteralValue):
+                    return _LiteralValue(math.sqrt(argument.value))
+                return argument**0.5
+            except Exception:  # pragma: no cover - exotic unit algebra
+                return None
+        if expr.func == "abs":
+            argument = values[0]
+            return _LiteralValue(abs(argument.value)) if isinstance(argument, _LiteralValue) else abs(argument)
+        if expr.func in ("min", "max"):
+            quantities = [value for value in values if isinstance(value, pint.Quantity)]
+            literals = [value.value for value in values if isinstance(value, _LiteralValue)]
+            if not quantities:
+                return _LiteralValue(min(literals) if expr.func == "min" else max(literals))
+            first = quantities[0]
+            try:
+                candidates = [float(quantity.to(first.units).magnitude) for quantity in quantities]
+            except Exception:
+                return None
+            candidates.extend(literals)
+            chosen = min(candidates) if expr.func == "min" else max(candidates)
+            return PINT.Quantity(chosen, first.units)
+        function = _TRANSCENDENTAL_FUNCTIONS.get(expr.func)
+        if function is None:  # pragma: no cover - schema validation prevents this
+            return None
+        argument = values[0]
+        if isinstance(argument, _LiteralValue):
+            numeric = argument.value
+        elif argument.dimensionless:
+            numeric = float(argument.to_base_units().magnitude)
+        else:
+            return None
+        try:
+            return PINT.Quantity(float(function(numeric)), "1")
+        except Exception:
+            return None
+    return None  # pragma: no cover - discriminated union is exhaustive
+
+
+def _thermal_expression_si(expression: Expr, spec: ProjectSpec, declared_unit: str) -> float | None:
+    """Evaluate a thermal expression with declared units; return SI magnitude."""
+    result = _quantity_node(expression, _quantity_context(spec))
+    if result is None:
+        return None
+    try:
+        if isinstance(result, _LiteralValue):
+            return _si_value(result.value, declared_unit)
+        return float(result.to_base_units().magnitude)
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
 def _build_environment(
     spec: ProjectSpec,
     symbols: dict[str, sympy.Symbol],
@@ -286,9 +463,12 @@ def _build_environment(
                 if constant is not None:
                     environment[symbols[name]] = sympy.Float(_si_value(constant, unit_text))
                     continue
-                # Symbolic thermal expression: every substituted symbol is
-                # already in SI, so the evaluated value is SI as well.
-                value = _evaluate(_lower(expression, symbols), environment)
+                # Mixed/symbolic thermal expression: evaluate with Pint using
+                # each parameter's declared unit, then convert to SI.
+                value = _thermal_expression_si(expression, spec, unit_text)
+                if value is None:
+                    # Last resort: symbols in the environment are already SI.
+                    value = _evaluate(_lower(expression, symbols), environment)
                 if value is not None:
                     environment[symbols[name]] = sympy.Float(value)
 
@@ -395,8 +575,10 @@ def _thermal_values(
             if constant is not None:
                 value = _si_value(constant, unit_text)
             else:
-                # Symbolic expressions evaluate in the already-SI environment.
-                value = _evaluate(_lower(expression, symbols), environment)
+                value = _thermal_expression_si(expression, spec, unit_text)
+                if value is None:
+                    # Last resort: symbols in the environment are already SI.
+                    value = _evaluate(_lower(expression, symbols), environment)
         if value is not None:
             values[name] = value
     return values
@@ -563,11 +745,13 @@ def _has_external_heat_input(
 ) -> bool:
     """True when the spec declares a non-zero surface/thermal heat input."""
     for rate_law in spec.rate_laws:
-        if rate_law.kind != "surface_heat_flux":
-            continue
-        value = _evaluate(_lower(rate_law.expr, symbols), environment)
-        if value is None or abs(value) > 1e-12:
-            return True
+        is_thermal_target = rate_law.target_field in ("T", "temperature")
+        if rate_law.kind == "surface_heat_flux" or (
+            rate_law.kind in ("boundary_flux", "bulk_source") and is_thermal_target
+        ):
+            value = _evaluate(_lower(rate_law.expr, symbols), environment)
+            if value is None or abs(value) > 1e-12:
+                return True
     for bc in spec.bcs:
         if bc.field in ("T", "temperature") and bc.kind in ("neumann", "nonlinear_flux"):
             value = _evaluate(_lower(bc.expr, symbols), environment)

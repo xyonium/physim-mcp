@@ -793,6 +793,37 @@ def test_thermal_declarations_are_normalized_to_si_in_analysis():
     assert math.isclose(artifact.dimensionless_numbers["Bi_T"], 60.0 * length / 0.6, rel_tol=1e-9)
 
 
+def test_mixed_symbolic_thermal_expression_uses_declared_units():
+    spec = _sample_sensor_spec()
+    spec.parameters.append(ParameterDecl(name="rho0", value=1.0, unit="g/cm^3", role="material"))
+    spec.thermal.rho = parse_expr("rho0 + 1")
+    spec.thermal.rho_unit = "g/cm^3"
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+
+    artifact = analyze_symbolic(spec)
+    length = 10e-6
+    # (1 + 1) g/cm^3 = 2000 kg/m^3, not 1000 + 1 = 1001.
+    assert math.isclose(
+        artifact.timescales["tau_therm"],
+        2000.0 * 1000.0 * length**2 / 0.6,
+        rel_tol=1e-9,
+    )
+
+    # A dimensionless multiplier must not be unit-scaled: 2 * rho0 is 2 g/cm^3.
+    multiplied = _sample_sensor_spec()
+    multiplied.parameters.append(ParameterDecl(name="rho0", value=1.0, unit="g/cm^3", role="material"))
+    multiplied.thermal.rho = parse_expr("2 * rho0")
+    multiplied.thermal.rho_unit = "g/cm^3"
+    multiplied_artifact = analyze_symbolic(multiplied)
+    assert math.isclose(
+        multiplied_artifact.timescales["tau_therm"],
+        2000.0 * 1000.0 * length**2 / 0.6,
+        rel_tol=1e-9,
+    )
+
+
 def test_characteristic_scale_units_are_normalized_to_metres():
     spec = _sample_sensor_spec()
     spec.characteristic_scales = CharacteristicScales(
@@ -868,6 +899,22 @@ def test_isothermal_withheld_for_surface_heating():
     # A non-zero thermal Neumann BC is an external heat flux.
     spec = _sample_sensor_spec()
     spec.bcs.append(BCSpec(field="T", boundary="bottom", kind="neumann", expr="q_flux"))
+    artifact = analyze_symbolic(spec)
+    assert not any(reduction.id == "isothermal" for reduction in artifact.physics_reductions)
+
+    # A non-zero thermal boundary_flux rate law is boundary heating too.
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="boundary_flux", target_field="T", domain_or_interface="outlet", expr="q_flux")
+    )
+    artifact = analyze_symbolic(spec)
+    assert not any(reduction.id == "isothermal" for reduction in artifact.physics_reductions)
+
+    # A non-zero thermal bulk_source rate law is volumetric heating too.
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="bulk_source", target_field="T", domain_or_interface="film", expr="q_vol")
+    )
     artifact = analyze_symbolic(spec)
     assert not any(reduction.id == "isothermal" for reduction in artifact.physics_reductions)
 
