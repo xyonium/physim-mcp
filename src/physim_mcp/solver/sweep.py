@@ -55,7 +55,7 @@ __all__ = [
     "SweepRunner",
 ]
 
-GRID_MODES = frozenset({"grid", "grid_1d", "grid_2d"})
+GRID_MODES = frozenset({"cartesian", "grid", "grid_1d", "grid_2d"})
 LHS_MODES = frozenset({"lhs", "latin_hypercube", "latin_hypercube_sampling"})
 
 #: Operating-point aliases that are not declared ``ParameterDecl`` values.
@@ -338,12 +338,26 @@ class SweepRunner:
         self._failed: list[SweepPoint] = []
         self._topology_checks: list[dict[str, Any]] = []
         self._pending_abort_reason: str | None = None
+        self._sweep_session: Any | None = None
+        self._session_adapter = bool(
+            getattr(self.adapter, "reuse_compiled_forms", False)
+        ) and callable(getattr(self.adapter, "create_sweep_session", None))
 
     # -- point generation --------------------------------------------------
     def _build_points(self) -> None:
         envelope = self.envelope
         if self.mode in GRID_MODES:
             grid = {str(name): list(values) for name, values in envelope.parameters.items()}
+            if self.mode == "grid_1d" and len(grid) != 1:
+                raise SweepEligibilityError(
+                    "mode 'grid_1d' needs exactly one swept parameter, got "
+                    f"{sorted(grid)}; use mode='cartesian'/'grid' for an N-D grid"
+                )
+            if self.mode == "grid_2d" and len(grid) != 2:
+                raise SweepEligibilityError(
+                    "mode 'grid_2d' needs exactly two swept parameters, got "
+                    f"{sorted(grid)}; use mode='cartesian'/'grid' for an N-D grid"
+                )
             if not grid:
                 raise SweepEligibilityError(
                     f"{self.mode} needs non-empty 'parameters' (name -> approved values)"
@@ -477,13 +491,9 @@ class SweepRunner:
                         "geometry artifact is attached; only material/operating parameters "
                         f"({sorted(declared)}) can be swept without geometry"
                     )
-                if name not in geometry_names:
-                    raise SweepEligibilityError(
-                        f"unknown sweep parameter {name!r}: not a declared spec parameter "
-                        f"({sorted(declared)}), not an operating-point alias, and not a "
-                        f"geometry parameter ({sorted(geometry_names)}). Fix the name or add "
-                        "the parameter to the geometry definition before requesting an approval."
-                    )
+                # Capability first: a frozen STEP import must always produce the
+                # actionable "no parametric timeline" guidance, even when its
+                # discovered parameter set is empty (so the name is unknown too).
                 eligibility = dict(self.geometry.sweep_eligibility or {})
                 if not bool(eligibility.get("geometry_parametric", False)):
                     source = str(
@@ -498,6 +508,13 @@ class SweepRunner:
                         "editable .sc design or rebuild gmsh_native geometry to sweep "
                         "geometry. Material/operating parameter sweeps remain eligible."
                         + (f" (source_kind={source!r})" if source else "")
+                    )
+                if name not in geometry_names:
+                    raise SweepEligibilityError(
+                        f"unknown sweep parameter {name!r}: not a declared spec parameter "
+                        f"({sorted(declared)}), not an operating-point alias, and not a "
+                        f"geometry parameter ({sorted(geometry_names)}). Fix the name or add "
+                        "the parameter to the geometry definition before requesting an approval."
                     )
                 if self.envelope.geometry_parametric is not True:
                     raise SweepEligibilityError(
@@ -534,17 +551,27 @@ class SweepRunner:
                         message=f"point {point.index} failed: {exc}",
                     )
                     continue
-                self._completed.append(point)
-                self._emit(
-                    stage="sweep",
-                    progress=self._progress,
-                    message=f"point {point.index} complete",
-                    sweep_point=point.index,
-                )
+                if point.status == RunStatus.COMPLETED:
+                    self._completed.append(point)
+                    self._emit(
+                        stage="sweep",
+                        progress=self._progress,
+                        message=f"point {point.index} complete",
+                        sweep_point=point.index,
+                    )
+                else:
+                    if point not in self._failed:
+                        self._failed.append(point)
+                    self._emit(
+                        stage="sweep",
+                        progress=self._progress,
+                        message=f"point {point.index} failed: {point.error}",
+                        sweep_point=point.index,
+                    )
         except SweepCancelled:
             raise
 
-        status = RunStatus.COMPLETED if not self._failed else RunStatus.PARTIAL
+        status = self._terminal_status()
         result = self._result(status)
         self._write_outputs(result, status=status, error=result.error, abort_reason=None)
         return result
@@ -579,15 +606,40 @@ class SweepRunner:
         point.run_id = plan.run_id
         point.run_dir = point_dir
         try:
-            result = self.adapter.execute(plan, self._point_progress(point))
+            result = self._execute_plan(plan, point)
         except Exception:
             point.run_id = plan.run_id
             point.run_dir = point_dir
             raise
-        point.status = result.status if result.status != RunStatus.RUNNING else RunStatus.COMPLETED
         point.kpis = dict(result.kpis or {})
         point.metrics = dict(result.metrics or {})
-        point.error = result.error
+        if result.status == RunStatus.COMPLETED and bool(getattr(result, "converged", True)):
+            point.status = RunStatus.COMPLETED
+            point.error = None
+        else:
+            point.status = (
+                result.status
+                if result.status in {RunStatus.PARTIAL, RunStatus.CANCELLED}
+                else RunStatus.FAILED
+            )
+            point.error = _adapter_failure_message(result)
+
+    def _execute_plan(self, plan: RunPlan, point: SweepPoint) -> SimulationResult:
+        """Execute one plan through the reused compiled session or the adapter."""
+        callback = self._point_progress(point)
+        if not self.geometry_sweep and self._session_adapter:
+            if self._sweep_session is None:
+                self._sweep_session = self.adapter.create_sweep_session(plan, callback)
+            return self._sweep_session.run_point(plan, callback)
+        return self.adapter.execute(plan, callback)
+
+    def _terminal_status(self) -> RunStatus:
+        """Terminal sweep status derived solely from point outcomes."""
+        if not self._failed and len(self._completed) == len(self.points):
+            return RunStatus.COMPLETED
+        if self._completed:
+            return RunStatus.PARTIAL
+        return RunStatus.FAILED
 
     def _spec_for_geometry_point(self, point: SweepPoint) -> ProjectSpec:
         """Geometry-only sweeps keep the spec (values are geometry dimensions)."""
@@ -800,6 +852,12 @@ class SweepRunner:
                 "pareto_objectives": objectives,
                 "sensitivity_ranking": ranking,
                 "topology_checks": self._topology_checks,
+                "compiled_form_session": self._sweep_session is not None,
+                "form_build_count": int(getattr(self.adapter, "form_build_count", 0) or 0),
+                "reused_compiled_forms": bool(
+                    self._sweep_session is not None
+                    and (len(self._completed) + len(self._failed)) > 1
+                ),
             },
             "points": rows,
         }
@@ -971,7 +1029,7 @@ class SweepRunner:
         if point not in self._failed:
             self._failed.append(point)
         self._pending_abort_reason = fatal.reason
-        status = RunStatus.PARTIAL if self._completed else RunStatus.FAILED
+        status = self._terminal_status()
         result = self._result(status)
         result.error = str(fatal)
         self._write_outputs(
@@ -1106,6 +1164,26 @@ class SweepRunner:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _adapter_failure_message(result: SimulationResult) -> str:
+    """Actionable description of an adapter-returned non-completed point."""
+    details: list[str] = []
+    if result.error:
+        details.append(str(result.error))
+    diagnostics = dict(result.diagnostics or {})
+    for key in ("message", "error", "reason"):
+        value = diagnostics.get(key)
+        if value and str(value) not in details:
+            details.append(str(value))
+    for warning in list(result.warnings or [])[-3:]:
+        if warning and str(warning) not in details:
+            details.append(str(warning))
+    status = result.status.value if isinstance(result.status, RunStatus) else str(result.status)
+    prefix = f"adapter returned status {status}"
+    if diagnostics.get("converged") is False:
+        prefix += " with converged=False"
+    return prefix + (": " + "; ".join(details) if details else "")
+
+
 def _default_adapter(solver_options: Mapping[str, Any] | None = None) -> Any:
     from physim_mcp.solver.fenicsx_sensor import FenicsxMixedDomainSensorAdapter
 

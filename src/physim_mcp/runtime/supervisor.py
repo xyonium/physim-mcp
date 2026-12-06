@@ -33,6 +33,7 @@ from typing import Any, Iterable, Mapping
 __all__ = [
     "ProcessRecord",
     "is_process_alive",
+    "read_process_pgrp",
     "read_process_stat",
     "read_process_cmdline",
     "refresh_process_record",
@@ -46,6 +47,8 @@ __all__ = [
 KILL_TIMEOUT_S = 5.0
 #: Poll interval while waiting for a detached process to exit.
 POLL_INTERVAL_S = 0.05
+#: How long ``spawn_detached`` waits for the child's /proc identity to appear.
+SPAWN_IDENTITY_TIMEOUT_S = 0.5
 
 #: ``Popen`` handles for children spawned by *this* process, used to reap zombies.
 _CHILDREN: dict[int, subprocess.Popen[bytes]] = {}
@@ -130,12 +133,13 @@ class ProcessRecord:
 # ---------------------------------------------------------------------------
 # /proc inspection
 # ---------------------------------------------------------------------------
-def read_process_stat(pid: int) -> tuple[str, int] | None:
-    """Return ``(state, start_ticks)`` for ``pid``, or ``None`` when unreadable.
+def _read_process_fields(pid: int) -> list[str] | None:
+    """Fields of ``/proc/<pid>/stat`` after the last ``')'`` (field 3 onwards).
 
     ``comm`` (field 2) is wrapped in parentheses and may contain spaces and
-    parentheses itself, so field parsing starts *after the last* ``')'``.
-    ``starttime`` is field 22 overall, i.e. ``fields[19]`` in the remainder.
+    parentheses itself, so parsing starts *after the last* ``')'``.  In the
+    returned list ``fields[0]`` is ``state``, ``fields[1]`` is ``ppid``,
+    ``fields[2]`` is ``pgrp`` and ``fields[19]`` is ``starttime``.
     """
     if pid <= 0:
         return None
@@ -147,14 +151,29 @@ def read_process_stat(pid: int) -> tuple[str, int] | None:
     if rparen < 0 or rparen + 2 >= len(raw):
         return None
     fields = raw[rparen + 2 :].split()
-    if len(fields) < 20:
+    return fields if len(fields) >= 20 else None
+
+
+def read_process_stat(pid: int) -> tuple[str, int] | None:
+    """Return ``(state, start_ticks)`` for ``pid``, or ``None`` when unreadable."""
+    fields = _read_process_fields(pid)
+    if fields is None:
         return None
-    state = fields[0]
     try:
-        start_ticks = int(fields[19])
+        return fields[0], int(fields[19])
     except ValueError:
         return None
-    return state, start_ticks
+
+
+def read_process_pgrp(pid: int) -> int | None:
+    """Return the process group of ``pid`` from ``/proc/<pid>/stat``."""
+    fields = _read_process_fields(pid)
+    if fields is None:
+        return None
+    try:
+        return int(fields[2])
+    except (IndexError, ValueError):
+        return None
 
 
 def read_process_cmdline(pid: int) -> list[str] | None:
@@ -219,6 +238,9 @@ def is_process_alive(rec: ProcessRecord) -> bool:
     """
     if rec.pid <= 0:
         return False
+    # Identity is mandatory: an incomplete record is *not* trusted (fail closed).
+    if rec.start_ticks <= 0 or not rec.cmdline:
+        return False
 
     child = _CHILDREN.get(rec.pid)
     if child is not None and child.poll() is not None:
@@ -239,21 +261,20 @@ def is_process_alive(rec: ProcessRecord) -> bool:
     state, start_ticks = stat
     if state in {"Z", "X", "x"}:
         return False
-    if rec.start_ticks > 0 and start_ticks != rec.start_ticks:
+    if start_ticks != rec.start_ticks:
         return False
-    if rec.cmdline:
-        actual = read_process_cmdline(rec.pid)
-        if actual is None:
-            # ``/proc/<pid>/cmdline`` can be transiently empty while a freshly
-            # exec'd child is still publishing its argv.  ``start_ticks`` has
-            # already matched, so retry briefly before trusting the identity.
-            for _ in range(4):
-                time.sleep(0.005)
-                actual = read_process_cmdline(rec.pid)
-                if actual is not None:
-                    break
-        if actual is not None and not _cmdline_matches(rec.cmdline, actual):
-            return False
+
+    actual = read_process_cmdline(rec.pid)
+    if not actual:
+        # ``/proc/<pid>/cmdline`` can be transiently empty while a freshly
+        # exec'd child publishes its argv; retry briefly, then fail closed.
+        for _ in range(4):
+            time.sleep(0.005)
+            actual = read_process_cmdline(rec.pid)
+            if actual:
+                break
+    if not actual or not _cmdline_matches(rec.cmdline, actual):
+        return False
     return True
 
 
@@ -330,12 +351,40 @@ def spawn_detached(
         pgid = os.getpgid(pid)
     except (ProcessLookupError, PermissionError):
         pgid = pid
-    stat = read_process_stat(pid)
-    actual_cmdline = read_process_cmdline(pid) or argv
+
+    # The child publishes its identity through /proc a moment after exec.
+    # Retry rather than persisting an untrackable record with start_ticks=0.
+    stat = None
+    actual_cmdline: list[str] | None = None
+    deadline = time.monotonic() + SPAWN_IDENTITY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        stat = read_process_stat(pid)
+        actual_cmdline = read_process_cmdline(pid)
+        if stat is not None and stat[1] > 0 and actual_cmdline:
+            break
+        time.sleep(0.005)
+
+    if stat is None or stat[1] <= 0 or not actual_cmdline:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable D-state
+            pass
+        finally:
+            _CHILDREN.pop(pid, None)
+        raise RuntimeError(
+            f"spawned process {pid} did not expose complete /proc identity metadata "
+            f"(start_ticks and cmdline) within {SPAWN_IDENTITY_TIMEOUT_S:.3f}s; refusing "
+            "to persist an untrackable process record"
+        )
+
     return ProcessRecord(
         pid=pid,
         pgid=pgid or pid,
-        start_ticks=stat[1] if stat is not None else 0,
+        start_ticks=stat[1],
         cmdline=actual_cmdline,
         log_path=str(target),
     )
@@ -361,29 +410,75 @@ def _signal_group(rec: ProcessRecord, sig: int) -> bool:
         return False
 
 
+def _process_group_has_live_members(pgid: int) -> bool:
+    """Whether any live, non-zombie process still belongs to ``pgid``.
+
+    The ``killpg(pgid, 0)`` probe is the fast path; the ``/proc`` scan proves
+    the group is empty even when a zombie leader keeps the group id reserved.
+    """
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:  # pragma: no cover - /proc always exists on Linux
+        return True  # cannot prove the group empty -> fail closed
+    own_pid = os.getpid()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own_pid:
+            continue
+        stat = read_process_stat(pid)
+        if stat is None or stat[0] in {"Z", "X", "x"}:
+            continue
+        if read_process_pgrp(pid) == pgid:
+            return True
+    return False
+
+
 def terminate_process_group(rec: ProcessRecord, grace_s: float = 3.0) -> bool:
-    """Terminate a detached worker, escalating SIGTERM -> SIGKILL if needed.
+    """Terminate a detached worker *and its process group*, escalating to SIGKILL.
 
     The liveness guard runs first: a recycled PID whose ``start_ticks`` or
-    cmdline no longer match is never signalled.  Returns ``True`` when the
-    recorded process is gone afterwards (including when it was already gone).
+    cmdline no longer match is never signalled (the group is then only inspected,
+    never signalled).  ``True`` means both the recorded process *and* every live
+    member of its process group are gone.
     """
     if rec.pid <= 0:
         return True
+    # Our own process group is never a target (a detached worker always has its
+    # own session/pgid, but tests may construct pathological records).
+    track_group = rec.pgid > 0 and rec.pgid != os.getpgrp()
+
+    def group_alive() -> bool:
+        return bool(track_group) and _process_group_has_live_members(rec.pgid)
+
     if not is_process_alive(rec):
         reap_process(rec)
-        return True
+        # We cannot verify the leader's identity any more, so we never signal the
+        # group; report success only when no live member remains.
+        return not group_alive()
 
     _signal_group(rec, signal.SIGTERM)
-    if wait_for_exit(rec, timeout_s=max(float(grace_s), 0.0)):
-        reap_process(rec)
-        return True
+    deadline = time.monotonic() + max(float(grace_s), 0.0)
+    while time.monotonic() < deadline:
+        if not is_process_alive(rec) and not group_alive():
+            reap_process(rec)
+            return True
+        time.sleep(POLL_INTERVAL_S)
 
-    # The worker ignored SIGTERM: take the whole group down hard.
+    # The worker (or a child) ignored SIGTERM: take the whole group down hard.
     _signal_group(rec, signal.SIGKILL)
     deadline = time.monotonic() + KILL_TIMEOUT_S
     while time.monotonic() < deadline:
-        if not is_process_alive(rec):
+        if not is_process_alive(rec) and not group_alive():
             break
         time.sleep(POLL_INTERVAL_S)
 
@@ -395,4 +490,4 @@ def terminate_process_group(rec: ProcessRecord, grace_s: float = 3.0) -> bool:
             pass
         finally:
             _CHILDREN.pop(rec.pid, None)
-    return not is_process_alive(rec)
+    return not is_process_alive(rec) and not group_alive()

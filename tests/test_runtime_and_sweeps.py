@@ -35,14 +35,22 @@ from physim_mcp.mesh.mesher import generate_mesh
 from physim_mcp.runtime.supervisor import (
     ProcessRecord,
     is_process_alive,
+    read_process_stat,
     spawn_detached,
 )
-from physim_mcp.runtime.worker import cancel_job, get_job_status, submit_sim_job
+from physim_mcp.runtime.worker import (
+    _record_project_outcome,
+    cancel_job,
+    get_job_status,
+    submit_sim_job,
+)
 from physim_mcp.schemas.artifacts import (
     GeometryArtifact,
     MeshArtifact,
     RunManifest,
+    RunPlan,
     RunStatus,
+    SimulationResult,
     WorkflowStage,
 )
 from physim_mcp.schemas.spec import (
@@ -223,6 +231,45 @@ def test_detached_worker_sigkill_pid_reuse_and_cancel(sensor_workspace, tmp_path
     # The same PID with the recorded start_ticks and cmdline *is* alive.
     assert is_process_alive(ProcessRecord.from_pid(os.getpid())) is True
 
+    # Fail-closed identity: the real start_ticks but a mismatched cmdline, a
+    # missing start_ticks, and an empty cmdline are all NOT our process.
+    stat = read_process_stat(os.getpid())
+    assert stat is not None
+    real_start_ticks = stat[1]
+    assert (
+        is_process_alive(
+            ProcessRecord(
+                pid=os.getpid(),
+                pgid=os.getpgrp(),
+                start_ticks=real_start_ticks,
+                cmdline=["definitely-not-this-process"],
+            )
+        )
+        is False
+    )
+    assert (
+        is_process_alive(
+            ProcessRecord(
+                pid=os.getpid(),
+                pgid=os.getpgrp(),
+                start_ticks=0,
+                cmdline=["python"],
+            )
+        )
+        is False
+    )
+    assert (
+        is_process_alive(
+            ProcessRecord(
+                pid=os.getpid(),
+                pgid=os.getpgrp(),
+                start_ticks=real_start_ticks,
+                cmdline=[],
+            )
+        )
+        is False
+    )
+
     # -- 2. SIGKILLed detached process reconciles to FAILED with log tail ----
     log_path = project_dir / "runs" / "crashed-run" / "log.txt"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,11 +337,12 @@ def test_detached_worker_sigkill_pid_reuse_and_cancel(sensor_workspace, tmp_path
         assert get_job_status(workspace_root, job["job_id"])["status"] == RunStatus.CANCELLED.value
 
         run_dir = Path(job["run_dir"])
-        if (run_dir / "manifest.json").is_file():
-            manifest = RunManifest.model_validate_json(
-                (run_dir / "manifest.json").read_text(encoding="utf-8")
-            )
-            assert manifest.status == RunStatus.CANCELLED
+        manifest_path = run_dir / "manifest.json"
+        assert manifest_path.is_file(), "cancellation must always persist a manifest"
+        manifest = RunManifest.model_validate_json(
+            manifest_path.read_text(encoding="utf-8")
+        )
+        assert manifest.status == RunStatus.CANCELLED
     finally:
         if is_process_alive(ProcessRecord.from_dict(job["process"])):
             os.killpg(job["process"]["pgid"], signal.SIGKILL)
@@ -335,6 +383,25 @@ def test_material_sweep_pareto_and_worker_does_not_import_server(sensor_workspac
         assert metrics["status"] == RunStatus.COMPLETED.value
         assert len(metrics["sweep_table"]) == 4
         assert all(row["status"] == RunStatus.COMPLETED.value for row in metrics["sweep_table"])
+
+        # Material sweep reuses ONE compiled form bundle across all 4 points and
+        # applies each point through live fem.Constant updates.
+        sweep_diagnostics = metrics["diagnostics"]["sweep"]
+        assert sweep_diagnostics["compiled_form_session"] is True
+        assert sweep_diagnostics["form_build_count"] == 1
+        assert sweep_diagnostics["reused_compiled_forms"] is True
+        # Constant updates really changed the physics at each reused point.
+        assert len(
+            {round(row["kpis"]["S_inf"], 9) for row in metrics["sweep_table"]}
+        ) > 1
+
+        # Every reused point still wrote its own metrics/manifest/fields there.
+        point_dirs = sorted((run_dir / "points").glob("point_*"))
+        assert len(point_dirs) == 4
+        for point_dir in point_dirs:
+            assert (point_dir / "manifest.json").is_file()
+            assert (point_dir / "metrics.json").is_file()
+            assert (point_dir / "fields").is_dir()
 
         # Sensitivity rankings: finite-difference / regression structure, ranked.
         assert set(metrics["sensitivities"]) >= {"S_inf", "t_90"}
@@ -377,15 +444,28 @@ def test_material_sweep_pareto_and_worker_does_not_import_server(sensor_workspac
         assert manifest.diagnostics["module_audit"] == audit
 
         # -- single-run path through the same worker ------------------------
+        # The spec carries an approved sweep envelope on purpose: an explicit
+        # RunPlan must still submit a single "run", never a sweep.
+        envelope_spec = spec.model_copy(update={"sweep_envelope": envelope})
         adapter = FenicsxMixedDomainSensorAdapter()
         single_run_dir = sensor_workspace.project_dir / "runs" / "single-run"
-        plan = adapter.prepare_run(spec, mesh, None, single_run_dir)
+        plan = adapter.prepare_run(envelope_spec, mesh, None, single_run_dir)
+        with pytest.raises(ValueError, match="both 'plan' and 'sweep'"):
+            submit_sim_job(
+                "sensor-sweep",
+                spec=envelope_spec,
+                plan=plan,
+                sweep=envelope,
+                workspace_root=workspace_root,
+            )
         single_job = submit_sim_job(
             "sensor-sweep",
-            spec=spec,
+            spec=envelope_spec,
             plan=plan,
             workspace_root=workspace_root,
         )
+        assert single_job["kind"] == "run"
+        assert single_job["sweep"] is None
         single = _wait_for_job(workspace_root, single_job["job_id"], timeout=180.0)
         assert single["status"] == RunStatus.COMPLETED.value, single.get("error")
         assert single["completed_points"] == 1
@@ -393,6 +473,7 @@ def test_material_sweep_pareto_and_worker_does_not_import_server(sensor_workspac
             (Path(single["run_dir"]) / "manifest.json").read_text(encoding="utf-8")
         )
         assert single_manifest.status == RunStatus.COMPLETED
+        assert single_manifest.mode == plan.mode != "sweep"
         assert "S_inf" in single_manifest.kpis
     finally:
         for record in (job["process"],):
@@ -511,19 +592,26 @@ def test_geometric_sweep_aborts_on_topology_break(tmp_path):
     assert metrics["status"] == RunStatus.PARTIAL.value
     assert len(metrics["sweep_table"]) == 3  # two completed + the failed point
 
-    # A frozen STEP import has no parametric timeline: rejected before any work.
-    step_geometry = geom.model_copy(deep=True)
-    step_geometry.source_kind = "step"
-    step_geometry.mode = "external_import"
-    step_geometry.native_spec = None
-    step_geometry.model_step = tmp_path / "project" / "geometry" / "model.step"
-    step_geometry.sweep_eligibility = {
-        "geometry_parametric": False,
-        "material_operating": True,
-        "reason": "STEP import has no parametric timeline",
-        "parameters": [],
-        "supported_sweeps": ["material", "operating"],
-    }
+    # A genuine frozen STEP import has no editable parameter set at all; the
+    # capability check must still produce the actionable parametric-timeline
+    # guidance instead of an "unknown parameter" error.
+    step_geometry = GeometryArtifact(
+        geometry_hash="frozen-step",
+        mode="external_import",
+        source_kind="step",
+        body_names=["SensingFilm", "Substrate"],
+        sweep_eligibility={
+            "geometry_parametric": False,
+            "material_operating": True,
+            "reason": (
+                "STEP import has no parametric timeline: the file is a frozen "
+                "boundary representation"
+            ),
+            "parameters": [],  # discovered_parameters is empty
+            "supported_sweeps": ["material", "operating"],
+        },
+        parameters={},
+    )
     step_envelope = SweepEnvelopeSpec(
         parameters={"Film.x1": [1.0e-3, 1.2e-3]},
         mode="grid_1d",
@@ -685,3 +773,192 @@ def test_solidcraft_geometry_sweep_rebuilds_parametric_timeline(tmp_path):
     assert (
         project_dir / "runs" / "sc-sweep" / "points" / "point_001" / "geometry" / "model.step"
     ).is_file()
+
+
+# ---------------------------------------------------------------------------
+# 5. Adapter-returned point failures are classified, never silently completed
+# ---------------------------------------------------------------------------
+class _ScriptedAdapter:
+    """Minimal adapter that returns scripted statuses without raising."""
+
+    name = "scripted_adapter"
+    reuse_compiled_forms = False
+
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.plan_calls = 0
+        self.execute_calls = 0
+
+    def prepare_run(self, spec, mesh, symbolic, run_dir):
+        run_dir = Path(run_dir).expanduser().resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.plan_calls += 1
+        return RunPlan(
+            run_id=f"scripted-{self.plan_calls:03d}",
+            project_id=spec.name,
+            mesh_path=mesh.msh_path,
+            run_dir=run_dir,
+            fields_dir=run_dir / "fields",
+            parameters={parameter.name: float(parameter.value) for parameter in spec.parameters},
+            mesh_hash=mesh.mesh_hash,
+            metadata={
+                "spec": spec.model_dump(mode="json"),
+                "mesh_artifact": mesh.model_dump(mode="json"),
+            },
+        )
+
+    def execute(self, plan, progress_cb):
+        status = self.statuses[self.execute_calls]
+        self.execute_calls += 1
+        completed = status == RunStatus.COMPLETED
+        return SimulationResult(
+            run_id=plan.run_id,
+            project_id=plan.project_id,
+            status=status,
+            converged=completed,
+            kpis={"S_inf": 1.0, "t_90": 1.0} if completed else {},
+            diagnostics={"converged": completed, "message": "synthetic solver failure"},
+            error=None if completed else "synthetic solver failure",
+        )
+
+
+def _scripted_envelope() -> SweepEnvelopeSpec:
+    return SweepEnvelopeSpec(
+        parameters={"k_ads": [1.0e-4, 2.0e-4]},
+        mode="grid_1d",
+        max_points=4,
+        kpis=["S_inf", "t_90"],
+    )
+
+
+def test_sweep_classifies_adapter_returned_failures(sensor_workspace, tmp_path):
+    spec = sensor_workspace.spec
+    mesh = sensor_workspace.mesh
+    envelope = _scripted_envelope()
+
+    # -- mixed outcome: FAILED (no exception) + COMPLETED => PARTIAL ----------
+    mixed_adapter = _ScriptedAdapter([RunStatus.FAILED, RunStatus.COMPLETED])
+    mixed = SweepRunner(
+        spec=spec.model_copy(update={"sweep_envelope": envelope}),
+        mesh=mesh,
+        envelope=envelope,
+        project_dir=tmp_path / "mixed",
+        adapter=mixed_adapter,
+        run_id="mixed-outcome",
+    ).run()
+    assert mixed.status == RunStatus.PARTIAL
+    assert mixed.completed_points == 1
+    assert mixed.total_points == 2
+    rows = {row["index"]: row for row in mixed.sweep_table}
+    assert rows[0]["status"] == RunStatus.FAILED.value
+    assert "adapter returned status FAILED" in (rows[0]["error"] or "")
+    assert "synthetic solver failure" in (rows[0]["error"] or "")
+    assert rows[1]["status"] == RunStatus.COMPLETED.value
+    mixed_manifest = RunManifest.model_validate_json(
+        (tmp_path / "mixed" / "runs" / "mixed-outcome" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert mixed_manifest.status == RunStatus.PARTIAL
+    assert mixed_manifest.completed_points == 1
+
+    # -- all points failed => FAILED (never PARTIAL) --------------------------
+    failed_adapter = _ScriptedAdapter([RunStatus.FAILED, RunStatus.FAILED])
+    failed = SweepRunner(
+        spec=spec.model_copy(update={"sweep_envelope": envelope}),
+        mesh=mesh,
+        envelope=envelope,
+        project_dir=tmp_path / "failed",
+        adapter=failed_adapter,
+        run_id="all-failed",
+    ).run()
+    assert failed.status == RunStatus.FAILED
+    assert failed.completed_points == 0
+    assert failed.total_points == 2
+    assert all(
+        row["status"] == RunStatus.FAILED.value for row in failed.sweep_table
+    )
+    failed_manifest = RunManifest.model_validate_json(
+        (tmp_path / "failed" / "runs" / "all-failed" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert failed_manifest.status == RunStatus.FAILED
+    assert failed_manifest.completed_points == 0
+    assert failed_manifest.error and "synthetic solver failure" in failed_manifest.error
+
+    # grid_1d/grid_2d arity is strict; 'cartesian' is the N-D escape hatch.
+    with pytest.raises(ValueError, match="grid_2d"):
+        SweepRunner(
+            spec=spec,
+            mesh=mesh,
+            envelope=SweepEnvelopeSpec(
+                parameters={"k_ads": [1.0, 2.0], "c_bulk": [1.0, 2.0], "D_A": [1.0, 2.0]},
+                mode="grid_2d",
+            ),
+            project_dir=tmp_path / "arity",
+            adapter=_ScriptedAdapter([]),
+        )
+    cartesian = SweepRunner(
+        spec=spec,
+        mesh=mesh,
+        envelope=SweepEnvelopeSpec(
+            parameters={"k_ads": [1.0, 2.0], "c_bulk": [1.0, 2.0], "D_A": [1.0, 2.0]},
+            mode="cartesian",
+            max_points=8,
+        ),
+        project_dir=tmp_path / "cartesian",
+        adapter=_ScriptedAdapter([]),
+    )
+    assert len(cartesian.points) == 8
+
+    # A FAILED sweep never advances the project to SOLVED.
+    store = WorkspaceStore(tmp_path / "ws")
+    store.create_project("failed sweep", project_id="failed-sweep", spec=spec)
+    _record_project_outcome(
+        tmp_path / "ws",
+        "failed-sweep",
+        "job-failed",
+        "run-failed",
+        failed.status,
+        error=failed.error,
+    )
+    assert store.get_project("failed-sweep").stage != WorkflowStage.SOLVED
+
+
+def test_submit_registers_active_job_before_spawn(sensor_workspace, tmp_path, monkeypatch):
+    """A fast worker must find its own job id in active_jobs when it starts."""
+    import physim_mcp.runtime.worker as worker_module
+
+    workspace_root = tmp_path / "workspace"
+    spec = sensor_workspace.spec
+    WorkspaceStore(workspace_root).create_project(
+        "active order", project_id="active-order", spec=spec
+    )
+    observed = {}
+
+    def fake_spawn(cmd, log_path, cwd, env=None):
+        issued_job_id = Path(cmd[-1]).stem
+        project = WorkspaceStore(workspace_root).get_project("active-order")
+        observed["active_at_spawn"] = issued_job_id in project.active_jobs
+        stat = read_process_stat(os.getpid())
+        assert stat is not None
+        return ProcessRecord(
+            pid=os.getpid(),
+            pgid=os.getpgrp(),
+            start_ticks=stat[1],
+            cmdline=[str(part) for part in cmd],
+            log_path=str(log_path),
+        )
+
+    monkeypatch.setattr(worker_module, "spawn_detached", fake_spawn)
+    job = submit_sim_job(
+        "active-order",
+        spec=spec,
+        mesh=sensor_workspace.mesh,
+        sweep=_material_envelope(),
+        workspace_root=workspace_root,
+    )
+    assert observed["active_at_spawn"] is True
+    # The fake spawn never started a worker, so the record remains RUNNING.
+    assert job["status"] == RunStatus.RUNNING.value

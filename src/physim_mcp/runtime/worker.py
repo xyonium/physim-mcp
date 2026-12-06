@@ -419,14 +419,17 @@ def submit_sim_job(
     python_executable: str | Path | None = None,
     solver_options: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
+    kind: str | None = None,
 ) -> dict[str, Any]:
     """Freeze a job, spawn its detached worker, and return the job record.
 
     Exactly one of ``plan`` (single run) or ``sweep`` (parameter sweep) is
-    required; when neither is given the spec's approved ``sweep_envelope`` is
-    used.  The worker is launched with ``start_new_session=True`` and its
-    identity (``pid``/``pgid``/``start_ticks``/``cmdline``) is recorded in the
-    job file before returning.
+    required.  Supplying both is an error; an explicit ``plan`` never falls back
+    to ``spec.sweep_envelope`` (the job stays a single ``"run"``).  The spec
+    envelope is only used when no plan was given and ``kind`` is unset/``"sweep"``.
+    The worker is launched with ``start_new_session=True`` and its identity
+    (``pid``/``pgid``/``start_ticks``/``cmdline``) is recorded in the job file
+    before returning.
     """
     workspace_root = _workspace_root(workspace_root)
     store = WorkspaceStore(workspace_root)
@@ -440,18 +443,35 @@ def submit_sim_job(
     except ValueError as exc:
         raise JobError(f"cannot submit a job for project {project_id!r}: {exc}") from exc
 
-    plan_model = plan if isinstance(plan, RunPlan) else (RunPlan.model_validate(dict(plan)) if plan else None)
-    sweep_model: SweepEnvelopeSpec | None
-    if isinstance(sweep, SweepEnvelopeSpec):
-        sweep_model = sweep
-    elif sweep is not None:
-        sweep_model = SweepEnvelopeSpec.model_validate(dict(sweep))
-    else:
-        sweep_model = spec_model.sweep_envelope
-    if plan_model is None and sweep_model is None:
-        raise JobError(
-            "submit_sim_job needs a RunPlan for a single run or a SweepEnvelopeSpec for a sweep"
+    if plan is not None and sweep is not None:
+        raise ValueError("Cannot supply both 'plan' and 'sweep' to submit_sim_job")
+    requested_kind = str(kind).strip().lower() if kind is not None else None
+    if requested_kind not in {None, "run", "single", "sweep"}:
+        raise ValueError(
+            f"unknown job kind {kind!r}; expected 'run' (single plan) or 'sweep'"
         )
+
+    plan_model = plan if isinstance(plan, RunPlan) else (RunPlan.model_validate(dict(plan)) if plan else None)
+    sweep_model: SweepEnvelopeSpec | None = None
+    if plan_model is not None:
+        if requested_kind == "sweep":
+            raise ValueError("kind='sweep' cannot be combined with an explicit RunPlan")
+        job_kind = "run"
+    else:
+        if requested_kind in {"run", "single"}:
+            raise ValueError(f"kind={requested_kind!r} requires an explicit RunPlan")
+        if isinstance(sweep, SweepEnvelopeSpec):
+            sweep_model = sweep
+        elif sweep is not None:
+            sweep_model = SweepEnvelopeSpec.model_validate(dict(sweep))
+        elif requested_kind in {None, "sweep"}:
+            sweep_model = spec_model.sweep_envelope
+        if sweep_model is None:
+            raise JobError(
+                "submit_sim_job needs a RunPlan for a single run or a SweepEnvelopeSpec "
+                "for a sweep"
+            )
+        job_kind = "sweep"
 
     geometry_model = geometry if isinstance(geometry, GeometryArtifact) else (
         GeometryArtifact.model_validate(dict(geometry)) if geometry else None
@@ -489,7 +509,7 @@ def submit_sim_job(
         "job_id": resolved_job_id,
         "project_id": project_id,
         "run_id": resolved_run_id,
-        "kind": "sweep" if sweep_model is not None else "single",
+        "kind": job_kind,
         "status": RunStatus.RUNNING.value,
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
@@ -509,7 +529,7 @@ def submit_sim_job(
         "worker_command": argv,
         "process": None,
         "progress": 0.0,
-        "completed_points": 1 if plan_model is not None else 0,
+        "completed_points": 0,
         "total_points": 1 if plan_model is not None else 0,
         "error": None,
         "log_tail": None,
@@ -518,6 +538,16 @@ def submit_sim_job(
     }
     with _job_lock(workspace_root, resolved_job_id):
         write_json_atomic(_jobs_dir(workspace_root) / f"{resolved_job_id}.json", job)
+
+    # Register the job *before* the worker can start and finish: a fast worker
+    # must find (and be able to remove) its own id in active_jobs.
+    def register_active(record: ProjectRecord) -> bool:
+        if resolved_job_id in record.active_jobs:
+            return False
+        record.active_jobs = [*record.active_jobs, resolved_job_id]
+        return True
+
+    _mutate_project(workspace_root, project_id, register_active)
 
     try:
         record = spawn_detached(argv, log_path, project_dir, dict(env) if env else None)
@@ -529,6 +559,10 @@ def submit_sim_job(
                 failed["error"] = f"failed to spawn detached worker: {exc}"
                 failed["finished_at"] = _now_iso()
                 _write_job(workspace_root, failed)
+        try:
+            _detach_job_from_project(workspace_root, project_id, resolved_job_id)
+        except Exception:  # pragma: no cover - the job failure is authoritative
+            pass
         raise JobError(f"failed to spawn detached worker for job {resolved_job_id!r}: {exc}") from exc
 
     with _job_lock(workspace_root, resolved_job_id):
@@ -537,13 +571,6 @@ def submit_sim_job(
             job["process"] = record.as_dict()
         _write_job(workspace_root, job)
 
-    def mutate(record: ProjectRecord) -> bool:
-        if resolved_job_id in record.active_jobs:
-            return False
-        record.active_jobs = [*record.active_jobs, resolved_job_id]
-        return True
-
-    _mutate_project(workspace_root, project_id, mutate)
     with _job_lock(workspace_root, resolved_job_id):
         return _load_job(workspace_root, resolved_job_id)
 
@@ -629,13 +656,27 @@ def cancel_job(workspace_root: str | Path, job_id: str) -> dict[str, Any]:
         record = ProcessRecord.from_dict(job.get("process"))
 
     terminated = True
+    still_alive = False
     if record.pid > 0:
         terminated = terminate_process_group(record)
+        still_alive = is_process_alive(refresh_process_record(record))
 
     with _job_lock(workspace_root, job_id):
         job = _load_job(workspace_root, job_id)
         if _status(job) in TERMINAL_STATUSES:
             result = job
+        elif not terminated:
+            # Termination failed (live leader or live process-group member):
+            # never publish a false CANCELLED.  Keep the job RUNNING and surface
+            # the failure so a caller can retry or escalate.
+            job["cancel_error"] = (
+                f"terminate_process_group could not stop pid {record.pid} "
+                f"(pgid {record.pgid}); the job is still running"
+            )
+            if still_alive:
+                job["cancel_error"] += f" (pid {record.pid} is still alive)"
+            job["cancel_requested_at"] = _now_iso()
+            result = _write_job(workspace_root, job)
         else:
             manifest_status = _current_manifest_status(job)
             if manifest_status in TERMINAL_STATUSES and manifest_status != RunStatus.CANCELLED.value:
@@ -645,12 +686,9 @@ def cancel_job(workspace_root: str | Path, job_id: str) -> dict[str, Any]:
             else:
                 tail = _job_log_tail(job)
                 job["status"] = RunStatus.CANCELLED.value
-                job["error"] = (
-                    "cancelled by request"
-                    if terminated
-                    else f"cancelled by request; process group {record.pgid} could not be confirmed dead"
-                )
+                job["error"] = "cancelled by request"
                 job["log_tail"] = tail
+                job["cancel_error"] = None
             job["finished_at"] = _now_iso()
             result = _write_job(workspace_root, job)
             _mark_run_terminal(
@@ -831,7 +869,7 @@ def _execute_job(workspace_root: Path, job_id: str, cancel_event: threading.Even
     try:
         if job.get("kind") == "sweep":
             result = _run_sweep(job, spec, workspace_root, cancel_event)
-        elif job.get("kind") == "single":
+        elif job.get("kind") in {"run", "single"}:
             result = _run_single(job, workspace_root, cancel_event)
         else:  # pragma: no cover - submission validates the kind
             raise JobError(f"unknown job kind {job.get('kind')!r}")

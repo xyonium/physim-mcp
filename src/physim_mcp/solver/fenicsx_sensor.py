@@ -112,6 +112,7 @@ from physim_mcp.symbolic.pint_checker import _constant_value
 from physim_mcp.symbolic.ufl_codegen import generate_weak_form_source, load_weak_form_module
 
 __all__ = [
+    "CompiledSweepSession",
     "DEFAULT_SOLVER_OPTIONS",
     "FenicsxMixedDomainSensorAdapter",
     "SolverNotConvergedError",
@@ -530,9 +531,11 @@ class _MixedDomainRun:
         comm: MPI.Comm,
         progress_cb: Callable[[ProgressEvent], None],
         mesh_input: tuple[Any, Any, Any] | None = None,
+        form_build_cb: Callable[[], None] | None = None,
     ) -> None:
         self.plan = plan
         self.mesh_input = mesh_input
+        self._form_build_cb = form_build_cb
         self.spec = spec
         self.mesh_artifact = mesh_artifact
         self.options = options
@@ -568,6 +571,56 @@ class _MixedDomainRun:
         self._theta_now: dict[str, float] = {}
         self._theta_prev: dict[str, float] = {}
         self._setup()
+
+    # -- material/operating sweep point reuse ----------------------------
+    def reset_for_point(
+        self,
+        plan: RunPlan,
+        progress_cb: Callable[[ProgressEvent], None] | None = None,
+    ) -> None:
+        """Re-target this *compiled* run at a new sweep point and reset its state.
+
+        The topology, spaces, ``FormContext``, ``FormBundle`` and PETSc solver are
+        reused unchanged; only live ``fem.Constant`` values (updated by the
+        calling session), initial conditions, histories and time are reset.
+        """
+        self.plan = plan
+        self.run_id = plan.run_id
+        self.mode = plan.mode
+        self.dt = float(plan.dt) if plan.dt else 1.0
+        self.t_end = float(plan.t_end) if plan.t_end else 0.0
+        self.dt_min = float(plan.dt_min) if plan.dt_min else max(self.dt * 1.0e-6, 1.0e-300)
+        if progress_cb is not None:
+            self.progress_cb = progress_cb
+        self.time = 0.0
+        self.step_count = 0
+        self.warnings = []
+        self._frame_times = []
+        self._frame_values = {}
+        self._dof_extrema = {}
+        self._observable_history = []
+        self._conservation_history = []
+        self._balance_raw = {}
+        self._balance_scale = {}
+        self._step_records = []
+        self._rollbacks = []
+        self._last_reason = None
+        self._last_residual = None
+        self.refinement = {"performed": False, "reason": "not evaluated"}
+        if getattr(self, "scalar_couplings", None):
+            self._scalar_history = {
+                coupling["block"].name: [] for coupling in self.scalar_couplings
+            }
+            for coupling in self.scalar_couplings:
+                # gamma_max is captured in the coupling descriptor, not only in
+                # the Constant, so refresh it when the sweep changes it.
+                coupling["gamma_max"] = self._gamma_max(coupling["block"])
+            self._theta_now = {}
+            self._theta_prev = {}
+            self._initialise_scalars()
+        self.dt_constant.value = self.dt
+        self._set_time(0.0)
+        self._initialise_fields()
 
     # -- deterministic PETSc option prefix -------------------------------
     def _make_petsc_prefix(self) -> str:
@@ -776,6 +829,8 @@ class _MixedDomainRun:
         if self.plan.weak_form_path is None:
             raise ValueError("RunPlan.weak_form_path is required")
         builder = load_weak_form_module(Path(self.plan.weak_form_path))
+        if self._form_build_cb is not None:
+            self._form_build_cb()
         self.bundle: FormBundle = builder(self.context)
         if not self.bundle.residual_blocks:
             raise ValueError("the generated weak form contains no residual blocks")
@@ -3260,6 +3315,83 @@ def _local_position(block: _Block, dof: int) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+class CompiledSweepSession:
+    """A compiled mixed-domain model reused across material/operating points.
+
+    Point 0 builds the :class:`MixedDomainTopology`, function spaces,
+    ``FormContext``, ``FormBundle`` (via ``build_forms(ctx)``) and the PETSc
+    solver exactly once.  Every later point updates the live
+    ``dolfinx.fem.Constant`` values through
+    :meth:`~physim_mcp.solver.protocol.FormContext.set_param` (which also updates
+    the per-submesh copies), re-applies initial conditions, and re-solves into
+    that point's own ``run_dir`` - without recompiling any UFL form.
+
+    :attr:`form_build_count` exposes how many times ``build_forms`` ran for this
+    session (always 1 for a healthy multi-point sweep).
+    """
+
+    def __init__(
+        self,
+        adapter: "FenicsxMixedDomainSensorAdapter",
+        run: _MixedDomainRun,
+    ) -> None:
+        self.adapter = adapter
+        self.run = run
+
+    @property
+    def form_build_count(self) -> int:
+        """How many times ``build_forms(ctx)`` has run for this session."""
+        return self.adapter.form_build_count
+
+    def run_point(
+        self,
+        plan: RunPlan,
+        progress_cb: Callable[[ProgressEvent], None],
+    ) -> SimulationResult:
+        """Re-solve the compiled model for the point described by ``plan``."""
+        spec = ProjectSpec.model_validate(plan.metadata["spec"])
+        self._apply_parameter_values(spec)
+        self.run.reset_for_point(plan, progress_cb)
+        return self.run.execute()
+
+    def _apply_parameter_values(self, spec: ProjectSpec) -> None:
+        run = self.run
+        baseline = run.spec
+        # Reusing compiled forms is only valid when the *structure* is identical:
+        # only declared parameter values and the operating point may differ.
+        left = baseline.model_dump(mode="json")
+        right = spec.model_dump(mode="json")
+        for payload in (left, right):
+            for parameter in payload.get("parameters", []):
+                parameter["value"] = 0.0
+            operating = payload.get("operating_point")
+            if isinstance(operating, dict):
+                operating["temperature"] = 0.0
+                operating["time"] = 0.0
+                operating["values"] = {}
+        if hash_canonical(left) != hash_canonical(right):
+            raise ValueError(
+                "compiled sweep session only supports parameter/operating-point value "
+                "changes; the point spec structurally differs from the baseline"
+            )
+        declared = {parameter.name for parameter in baseline.parameters}
+        for parameter in spec.parameters:
+            if parameter.name not in declared:
+                continue
+            for target in baseline.parameters:
+                if target.name == parameter.name:
+                    target.value = float(parameter.value)
+                    break
+            # Live fem.Constant update, including any submesh copies: no UFL
+            # recompilation and no form rebuild.
+            run.context.set_param(parameter.name, float(parameter.value))
+        baseline.operating_point = spec.operating_point.model_copy(deep=True)
+        if "T_operating" in run.context.params and "T_operating" not in declared:
+            run.context.set_param(
+                "T_operating", float(spec.operating_point.temperature)
+            )
+
+
 class FenicsxMixedDomainSensorAdapter:
     """The native ``sensor_rd`` adapter (DOLFINx >= 0.10, PETSc SNES)."""
 
@@ -3272,9 +3404,44 @@ class FenicsxMixedDomainSensorAdapter:
         *,
         solver_options: dict[str, Any] | None = None,
         comm: MPI.Comm | None = None,
+        reuse_compiled_forms: bool = True,
     ) -> None:
         self.solver_options = dict(solver_options or {})
         self.comm = MPI.COMM_WORLD if comm is None else comm
+        #: Sweeps reuse one compiled bundle for all material/operating points.
+        self.reuse_compiled_forms = bool(reuse_compiled_forms)
+        #: Number of ``build_forms(ctx)`` invocations on this adapter instance.
+        self.form_build_count = 0
+
+    def _note_form_build(self) -> None:
+        """Count one compile of the weak-form bundle (sweep diagnostics)."""
+        self.form_build_count += 1
+
+    def create_sweep_session(
+        self,
+        baseline_plan: RunPlan,
+        progress_cb: Callable[[ProgressEvent], None] | None = None,
+    ) -> CompiledSweepSession:
+        """Compile the baseline point once for reuse by later material points."""
+        if not self.reuse_compiled_forms:
+            raise RuntimeError(
+                "create_sweep_session() requires reuse_compiled_forms=True"
+            )
+        spec = ProjectSpec.model_validate(baseline_plan.metadata["spec"])
+        mesh_artifact = MeshArtifact.model_validate(
+            baseline_plan.metadata["mesh_artifact"]
+        )
+        options = {**DEFAULT_SOLVER_OPTIONS, **dict(baseline_plan.solver_options or {})}
+        run = _MixedDomainRun(
+            plan=baseline_plan,
+            spec=spec,
+            mesh_artifact=mesh_artifact,
+            options=options,
+            comm=self.comm,
+            progress_cb=progress_cb or (lambda event: None),
+            form_build_cb=self._note_form_build,
+        )
+        return CompiledSweepSession(self, run)
 
     # -- validation ------------------------------------------------------
     def validate_spec(self, spec: ProjectSpec) -> list[ValidationIssue]:
@@ -3461,5 +3628,6 @@ class FenicsxMixedDomainSensorAdapter:
             options=options,
             comm=self.comm,
             progress_cb=progress_cb,
+            form_build_cb=self._note_form_build,
         )
         return run.execute()
