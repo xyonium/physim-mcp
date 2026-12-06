@@ -197,6 +197,8 @@ export class ViewerScene {
   private pointerStart: { x: number; y: number } | null = null;
   private bounds = new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
   private radius = 1;
+  /** True when the raw geometry is flat in Z (computed *before* axis padding). */
+  private isPlanar = false;
 
   constructor(container: HTMLElement, bundle: BundlePayload, resources: ResourceSet, options: SceneOptions = {}) {
     this.container = container;
@@ -388,6 +390,11 @@ export class ViewerScene {
     if (bounds.isEmpty()) bounds.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
     const size = new THREE.Vector3();
     bounds.getSize(size);
+    // Determine planarity from the *raw* spans: padding a flat axis below would
+    // otherwise turn every 2D mesh into an apparently volumetric scene.
+    const rawLargest = Math.max(size.x, size.y, 1e-12);
+    this.isPlanar =
+      size.z <= 1e-6 * Math.max(size.x, size.y, 1e-12) && rawLargest > 0;
     const largest = Math.max(size.x, size.y, size.z, 1e-9);
     if (size.x < largest * 1e-6) {
       bounds.min.x -= largest * 0.05;
@@ -422,7 +429,7 @@ export class ViewerScene {
     grid.position.set(center.x, this.bounds.min.y - span * 0.08, center.z);
     (grid.material as THREE.Material).transparent = true;
     (grid.material as THREE.Material).opacity = 0.55;
-    grid.visible = size.z <= 1e-12;
+    grid.visible = this.isPlanar;
     this.scene.add(grid);
   }
 
@@ -433,7 +440,7 @@ export class ViewerScene {
     this.bounds.getCenter(center);
     const radius = Math.max(this.radius, 1e-9);
     const distance = radius * 3.2;
-    const planar = size.z <= Math.max(size.x, size.y) * 1e-6;
+    const planar = this.isPlanar;
     if (planar) {
       this.camera.position.set(center.x, center.y, center.z + distance);
       this.camera.up.set(0, 1, 0);
@@ -612,11 +619,31 @@ export class ViewerScene {
     }
   }
 
+  /**
+   * Map the global timeline position onto *this* layer's own keyframes.
+   *
+   * A steady layer (``frames = 1``) stays on frame 0 while a transient overlay
+   * scrubs, instead of reading past its buffer and rendering zeros.
+   */
+  private layerFramePosition(layer: Layer): {
+    index: number;
+    low: number;
+    high: number;
+    blend: number;
+  } {
+    const nVertices = Math.max(layer.mesh.n_vertices, 1);
+    const derived = layer.values
+      ? Math.round(layer.values.length / nVertices)
+      : layer.frameCount;
+    const count = Math.max(1, derived || 1);
+    const index = Math.min(Math.max(this.frame, 0), count - 1);
+    const low = Math.floor(index);
+    const high = Math.min(Math.ceil(index), count - 1);
+    return { index, low, high, blend: index - low };
+  }
+
   private updateColors(force = false): void {
     const lut = buildLut(this.colormap);
-    const lowFrame = Math.floor(this.frame);
-    const highFrame = Math.min(Math.ceil(this.frame), Math.max(this.frameCount - 1, 0));
-    const blend = this.frame - lowFrame;
     for (const layer of this.layers.values()) {
       if (!layer.object.visible && !force) continue;
       const colors = layer.colors;
@@ -629,12 +656,13 @@ export class ViewerScene {
         const nVertices = layer.mesh.n_vertices;
         const [low, high] = layer.range;
         const span = high - low || 1;
-        const offsetLow = lowFrame * nVertices;
-        const offsetHigh = highFrame * nVertices;
+        const framePosition = this.layerFramePosition(layer);
+        const offsetLow = framePosition.low * nVertices;
+        const offsetHigh = framePosition.high * nVertices;
         for (let index = 0; index < nVertices; index += 1) {
           const first = layer.values[offsetLow + index] ?? 0;
           const second = layer.values[offsetHigh + index] ?? first;
-          const value = first + (second - first) * blend;
+          const value = first + (second - first) * framePosition.blend;
           let normalized = (value - low) / span;
           if (!Number.isFinite(normalized)) normalized = 0;
           normalized = Math.min(Math.max(normalized, 0), 1);
@@ -719,9 +747,18 @@ export class ViewerScene {
   private emitColorbar(): void {
     const layer = this.activeMeshId ? this.layers.get(this.activeMeshId) : undefined;
     if (!layer) return;
-    const frame = Math.round(this.frame);
-    const time = layer.times[Math.min(frame, layer.times.length - 1)];
-    const frameLabel = Number.isFinite(time) ? `frame ${frame + 1} / ${layer.frameCount} · t = ${formatTime(time)}` : `frame ${frame + 1} / ${layer.frameCount}`;
+    const globalFrame = Math.min(
+      Math.round(this.frame),
+      Math.max(this.frameCount - 1, 0),
+    );
+    const position = this.layerFramePosition(layer);
+    const layerFrame = Math.round(position.index);
+    const time = layer.times[Math.min(layerFrame, layer.times.length - 1)];
+    const clamped = layer.frameCount > 1 && layerFrame !== globalFrame;
+    const frameLabel =
+      `frame ${globalFrame + 1} / ${this.frameCount}` +
+      (clamped ? ` · layer ${layerFrame + 1}/${layer.frameCount}` : "") +
+      (Number.isFinite(time) ? ` · t = ${formatTime(time)}` : "");
     this.options.onColorbar?.({
       name: layer.field?.name ?? "geometry",
       units: layer.field?.units ?? "",
@@ -793,16 +830,14 @@ export class ViewerScene {
   private sampleField(layer: Layer, vertices: number[]): number | null {
     if (!layer.values || !layer.field || !vertices.length) return null;
     const nVertices = layer.mesh.n_vertices;
-    const lowFrame = Math.floor(this.frame);
-    const highFrame = Math.min(Math.ceil(this.frame), Math.max(layer.frameCount - 1, 0));
-    const blend = this.frame - lowFrame;
+    const framePosition = this.layerFramePosition(layer);
     let total = 0;
     let count = 0;
     for (const vertex of vertices) {
       if (vertex >= nVertices) continue;
-      const first = layer.values[lowFrame * nVertices + vertex] ?? 0;
-      const second = layer.values[highFrame * nVertices + vertex] ?? first;
-      total += first + (second - first) * blend;
+      const first = layer.values[framePosition.low * nVertices + vertex] ?? 0;
+      const second = layer.values[framePosition.high * nVertices + vertex] ?? first;
+      total += first + (second - first) * framePosition.blend;
       count += 1;
     }
     return count ? total / count : null;

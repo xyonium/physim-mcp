@@ -761,7 +761,6 @@ input[type="range"]:disabled {
   position: absolute;
   z-index: 5;
   pointer-events: none;
-  transform: translateY(-50%);
   background: rgba(8, 13, 23, 0.94);
   border: 1px solid rgba(56, 189, 248, 0.35);
   border-radius: 8px;
@@ -775,6 +774,11 @@ input[type="range"]:disabled {
 
 .chart-tooltip b {
   color: var(--text);
+}
+
+.chart-tooltip[hidden],
+.chart-inspect[hidden] {
+  display: none;
 }
 
 .tooltip-x {
@@ -1134,4 +1138,150 @@ input[type="range"]:disabled {
   .spinner {
     animation: none;
   }
+}
+
+/* --------------------------------------------------- interactive charts */
+.chart-overlay {
+  cursor: crosshair;
+}
+
+.chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-top: 0.35rem;
+}
+
+.chart-hint {
+  font-size: 0.63rem;
+  color: var(--text-dim);
+  letter-spacing: 0.01em;
+}
+
+.chart-reset {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-muted);
+  border-radius: 7px;
+  padding: 0.18rem 0.5rem;
+  font-size: 0.66rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.chart-reset:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chart-point-active {
+  stroke: #f8fafc;
+  stroke-width: 2.5;
+}
+
+.chart-cell-active {
+  stroke: #f8fafc;
+  stroke-width: 2.4;
+}
+
+.chart-tooltip-title {
+  color: var(--text);
+  font-weight: 600;
+  margin-bottom: 0.15rem;
+}
+
+.chart-tooltip-badge,
+.chart-inspect-badge {
+  display: inline-block;
+  margin-bottom: 0.25rem;
+  padding: 0.02rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.58rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--pink);
+  border: 1px solid rgba(244, 114, 182, 0.45);
+  background: rgba(244, 114, 182, 0.12);
+}
+
+.chart-inspect {
+  margin-top: 0.55rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 10px;
+  background: rgba(9, 15, 26, 0.78);
+}
+
+.chart-inspect-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.4rem;
+}
+
+.chart-inspect-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.chart-inspect-head .chart-inspect-badge {
+  margin-bottom: 0;
+}
+
+.chart-inspect-clear {
+  margin-left: auto;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 6px;
+  padding: 0.1rem 0.42rem;
+  font-size: 0.62rem;
+  cursor: pointer;
+}
+
+.chart-inspect-clear:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.chart-inspect-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.12rem 0.9rem;
+  font-size: 0.7rem;
+  font-family: var(--font-mono);
+}
+
+.inspect-key {
+  color: var(--text-dim);
+}
+
+.inspect-value {
+  color: var(--text);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tooltip-heading {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  margin-bottom: 0.15rem;
+}
+
+.tooltip-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  color: var(--text-muted);
+}
+
+.tooltip-row b {
+  color: var(--text);
 }

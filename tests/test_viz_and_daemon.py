@@ -43,8 +43,11 @@ from physim_mcp.runtime.supervisor import (
 )
 from physim_mcp.viz.bundler import (
     ManifestIncompleteError,
+    VizTable,
+    _sanitize_tables,
     build_viz_bundle,
     bundle_payload,
+    load_bundle,
 )
 from physim_mcp.viz.daemon import ensure_viewer_daemon, stop_viewer_daemon
 from physim_mcp.viz.export_html import export_standalone_html
@@ -307,6 +310,24 @@ def _complete_meshes() -> list[dict]:
 def _write_complete_project(root: Path) -> Path:
     project_dir = root / PROJECT_ID
     _write_project(project_dir)
+    geometry_dir = project_dir / "geometry"
+    geometry_dir.mkdir(parents=True, exist_ok=True)
+    (geometry_dir / "model.sc").write_text(
+        "// SolidCraft parametric sensor model\nversion 1\n", encoding="utf-8"
+    )
+    (geometry_dir / "model.step").write_text(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('sensor'),'2;1');\nENDSEC;\nEND-ISO-10303-21;\n",
+        encoding="utf-8",
+    )
+    project_record = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+    project_record["geometry"] = {
+        "model_sc": "geometry/model.sc",
+        "model_step": "geometry/model.step",
+        "mode": "gmsh_native",
+    }
+    (project_dir / "project.json").write_text(
+        json.dumps(project_record, indent=2) + "\n", encoding="utf-8"
+    )
     run_dir = project_dir / "runs" / RUN_OK
     _write_fields(
         run_dir,
@@ -396,7 +417,11 @@ def _write_sweep_run(project_dir: Path, run_id: str = "run_sweep") -> Path:
             "index": index,
             "status": "COMPLETED",
             "values": {"k_ads": 1.0e-4 * (index + 1), "D_A": 1.0e-9 * (index + 1)},
-            "kpis": {"S_inf": 0.4 + 0.1 * index, "t_90": 4.0 - 0.5 * index},
+            "kpis": {
+                "S_inf": 0.4 + 0.1 * index,
+                "t_90": 4.0 - 0.5 * index,
+                "residual": float("nan") if index == 1 else 0.5,
+            },
             "run_dir": str(run_dir / "points" / f"point_{index:03d}"),
         }
         for index in range(3)
@@ -561,8 +586,11 @@ def test_completed_bundle_has_layers_float32_buffers_and_png_snapshots(project_d
     assert bundle.hashes["spec_hash"] == SPEC_HASH
     assert bundle.hashes["mesh_hash"] == MESH_HASH
     assert bundle.diagnostics["converged"] is True
-    downloads = {item["kind"] for item in bundle.diagnostics["downloads"]}
+    downloads = {item["kind"]: item for item in bundle.diagnostics["downloads"]}
     assert "csv" in downloads
+    assert downloads["sc"]["path"] == "geometry/model.sc"
+    assert downloads["step"]["path"] == "geometry/model.step"
+    assert (project_dir / downloads["sc"]["path"]).is_file()
 
     # viz/viz_bundle.json is persisted next to the buffers.
     bundle_path = project_dir / "viz" / "viz_bundle.json"
@@ -736,6 +764,15 @@ def test_viewer_daemon_port_collision_reuse_health_and_api(project_root: Path):
             }
             assert len(served.content) % 4 == 0
             assert len(served.content) == 9 * 3 * 4
+
+            # CAD artifacts referenced by the bundle are downloadable.
+            sc_model = client.get(f"{base}/api/projects/{PROJECT_ID}/files/geometry/model.sc")
+            assert sc_model.status_code == 200
+            assert "text/plain" in sc_model.headers["content-type"]
+            assert "SolidCraft" in sc_model.text
+            step_model = client.get(f"{base}/api/projects/{PROJECT_ID}/files/geometry/model.step")
+            assert step_model.status_code == 200
+            assert "ISO-10303-21" in step_model.text
 
             # Path traversal and missing files are refused.
             assert (
@@ -1095,3 +1132,200 @@ def test_export_writes_a_valid_file_even_for_impossible_budget(project_dir: Path
     payload = json.loads(_extract_payload(content, "physim-bundle-payload"))
     assert payload["meta"]["data_omitted"] is True
     assert payload["bundle"]["run_id"] == RUN_OK
+
+
+# ---------------------------------------------------------------------------
+# 7. Fix Round 1: cache revalidation, nullable diagnostics, frontend contracts
+# ---------------------------------------------------------------------------
+def _write_minimal_run(project_dir: Path, run_id: str = "run_nan") -> Path:
+    _write_project(project_dir, last_run_id=run_id)
+    points, cells = _grid_2d(2)
+    run_dir = project_dir / "runs" / run_id
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": cells,
+                "fields": {"c_A": _transient_frames(len(points), frames=2)},
+            }
+        ],
+        scalars={"S_inf": [0.1, 0.5]},
+        times=[0.0, 1.0],
+    )
+    _write_manifest(run_dir, mode="transient")
+    return run_dir
+
+
+def test_stale_cached_bundle_is_rejected_after_hash_and_status_mutation(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from physim_mcp.viz.daemon import create_app
+
+    workspace_root = tmp_path / "stale-workspace"
+    project_dir = _write_complete_project(workspace_root)
+    bundle, _ = build_viz_bundle(project_dir, RUN_OK)
+    assert bundle.run_id == RUN_OK
+    assert load_bundle(project_dir, RUN_OK) is not None
+
+    client = TestClient(create_app(workspace_root, token="test-token"))
+    valid = client.get(
+        f"/api/projects/{PROJECT_ID}/bundle", params={"run_id": RUN_OK}
+    )
+    assert valid.status_code == 200
+
+    # A truncated buffer invalidates the cache; load_bundle asks for a rebuild.
+    vertices = project_dir / "viz" / "vertices_whole_domain.bin"
+    original = vertices.read_bytes()
+    vertices.write_bytes(original[:-4])
+    assert load_bundle(project_dir, RUN_OK) is None
+    build_viz_bundle(project_dir, RUN_OK)  # restore a valid cache
+
+    # Mutating the project's spec hash makes the cached run stale: reuse must be
+    # refused (not silently served) by the bundler, the exporter and the daemon.
+    project_path = project_dir / "project.json"
+    project = json.loads(project_path.read_text(encoding="utf-8"))
+    project["spec_hash"] = "spec-mutated-after-build"
+    project_path.write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ManifestIncompleteError, match="spec"):
+        load_bundle(project_dir, RUN_OK)
+    with pytest.raises(ManifestIncompleteError):
+        export_standalone_html(project_dir, RUN_OK, max_size_mb=5.0)
+    stale_response = client.get(
+        f"/api/projects/{PROJECT_ID}/bundle", params={"run_id": RUN_OK}
+    )
+    assert stale_response.status_code == 409
+    assert "spec" in stale_response.json()["detail"]
+
+    # Restore the hash, then invalidate the manifest status itself.
+    project["spec_hash"] = SPEC_HASH
+    project_path.write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
+    manifest_path = project_dir / "runs" / RUN_OK / "manifest.json"
+    manifest_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_payload["status"] = "FAILED"
+    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ManifestIncompleteError, match="FAILED"):
+        load_bundle(project_dir, RUN_OK)
+    with pytest.raises(ManifestIncompleteError):
+        export_standalone_html(project_dir, RUN_OK, max_size_mb=5.0)
+    failed_response = client.get(
+        f"/api/projects/{PROJECT_ID}/bundle", params={"run_id": RUN_OK}
+    )
+    assert failed_response.status_code == 409
+    assert "FAILED" in failed_response.json()["detail"]
+
+
+def test_non_finite_diagnostics_stay_null_and_warn(tmp_path: Path):
+    project_dir = tmp_path / "nan-workspace" / PROJECT_ID
+    run_dir = _write_minimal_run(project_dir, "run_nan")
+    manifest_path = run_dir / "manifest.json"
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["kpis"] = {"S_inf": float("nan"), "t_90": 2.5}
+    payload["metrics"] = {"steps": float("inf"), "dt": 1.0e-3}
+    payload["conservation_errors"] = {"c_A": float("nan"), "thermal": 1.0e-10}
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    bundle, _ = build_viz_bundle(project_dir, "run_nan")
+    assert bundle.diagnostics["kpis"]["S_inf"] is None
+    assert bundle.diagnostics["kpis"]["t_90"] == pytest.approx(2.5)
+    assert bundle.diagnostics["metrics"]["steps"] is None
+    assert bundle.diagnostics["metrics"]["dt"] == pytest.approx(1.0e-3)
+    assert bundle.diagnostics["conservation_errors"]["c_A"] is None
+    assert bundle.diagnostics["conservation_errors"]["thermal"] == pytest.approx(1.0e-10)
+    warnings = " ".join(bundle.diagnostics["warnings"])
+    assert "non-finite" in warnings
+    assert "S_inf" in warnings and "steps" in warnings and "c_A" in warnings
+
+    persisted_text = (project_dir / "viz" / "viz_bundle.json").read_text(encoding="utf-8")
+    assert "NaN" not in persisted_text
+    assert "Infinity" not in persisted_text
+    persisted = json.loads(persisted_text)
+    assert persisted["diagnostics"]["kpis"]["S_inf"] is None
+    assert persisted["diagnostics"]["conservation_errors"]["c_A"] is None
+
+
+def test_sweep_table_non_finite_cells_become_null(project_dir: Path):
+    bundle, _ = build_viz_bundle(project_dir, "run_sweep")
+    table = next(item for item in bundle.tables if item.name == "sweep_table")
+    assert "residual" in table.columns
+    column = table.columns.index("residual")
+    values = [row[column] for row in table.rows]
+    assert None in values
+    assert all(value is None or isinstance(value, (int, float)) for value in values)
+    assert any(
+        "residual" in warning and "non-finite" in warning
+        for warning in bundle.diagnostics["warnings"]
+    )
+
+    direct = VizTable(name="probe", columns=["a", "b"], rows=[[float("nan"), 1.0]])
+    warnings: list[str] = []
+    _sanitize_tables([direct], warnings)
+    assert direct.rows == [[None, 1.0]]
+    assert warnings and "probe.a" in warnings[0]
+
+
+def test_frontend_interaction_lifecycle_and_planar_contracts():
+    from physim_mcp import viz as viz_package
+
+    package_dir = Path(viz_package.__file__).parent
+    frontend = package_dir / "frontend" / "src"
+    charts = (frontend / "charts.ts").read_text(encoding="utf-8")
+    for token in (
+        '"pointermove"',
+        '"pointerleave"',
+        '"pointerdown"',
+        '"wheel"',
+        '"dblclick"',
+        "chart-inspect",
+        "chart-tooltip",
+        "Reset view",
+        "chart-cell-active",
+    ):
+        assert token in charts, f"charts.ts is missing {token}"
+    assert ".innerHTML" not in charts, "charts.ts must build DOM with textContent"
+
+    scene = (frontend / "scene.ts").read_text(encoding="utf-8")
+    assert "layerFramePosition" in scene
+    assert "framePosition.low" in scene and "framePosition.high" in scene
+    assert "Math.min(Math.max(this.frame, 0), count - 1)" in scene
+    assert "grid.visible = this.isPlanar" in scene
+    assert scene.index("this.isPlanar =") < scene.index("bounds.min.z -= largest")
+
+    main = (frontend / "main.ts").read_text(encoding="utf-8")
+    for token in (
+        "activeCleanup",
+        "disposeActiveView",
+        "renderGeneration",
+        "window.clearInterval(playbackInterval)",
+        'window.removeEventListener("keydown", onKeyDown)',
+    ):
+        assert token in main, f"main.ts is missing {token}"
+
+    static_dir = package_dir / "static" / "assets"
+    bundle_js = next(static_dir.glob("*.js")).read_text(encoding="utf-8")
+    for token in ("pointermove", "pointerleave", "wheel", "dblclick", "chart-inspect"):
+        assert token in bundle_js, f"built viewer JS is missing {token}"
+
+
+def test_cad_artifacts_are_listed_and_served(project_dir: Path):
+    from fastapi.testclient import TestClient
+
+    from physim_mcp.viz.daemon import create_app
+
+    bundle, _ = build_viz_bundle(project_dir, RUN_OK)
+    downloads = {item["kind"]: item for item in bundle.diagnostics["downloads"]}
+    assert {"sc", "step", "csv"} <= set(downloads)
+    assert downloads["sc"]["path"] == "geometry/model.sc"
+    assert downloads["step"]["path"] == "geometry/model.step"
+
+    client = TestClient(create_app(project_dir.parent, token="cad"))
+    for kind, marker in (("sc", "SolidCraft"), ("step", "ISO-10303-21")):
+        relative = downloads[kind]["path"]
+        response = client.get(f"/api/projects/{PROJECT_ID}/files/{relative}")
+        assert response.status_code == 200
+        assert "text/plain" in response.headers["content-type"]
+        assert marker in response.text

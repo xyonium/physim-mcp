@@ -265,10 +265,12 @@ class RunManifest(_Artifact):
     weak_form_hash: str = ""
     geometry_hash: str = ""
     mesh_hash: str = ""
-    kpis: dict[str, float] = Field(default_factory=dict)
-    metrics: dict[str, float] = Field(default_factory=dict)
+    # ``None`` is a legitimate value: a diverged/NaN metric must stay visibly
+    # missing rather than being coerced to a physically meaningful zero.
+    kpis: dict[str, float | None] = Field(default_factory=dict)
+    metrics: dict[str, float | None] = Field(default_factory=dict)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
-    conservation_errors: dict[str, float] = Field(default_factory=dict)
+    conservation_errors: dict[str, float | None] = Field(default_factory=dict)
     bounds_violations: dict[str, Any] = Field(default_factory=dict)
     completed_points: int = Field(default=0, ge=0)
     total_points: int = Field(default=0, ge=0)
@@ -290,10 +292,12 @@ class SimulationResult(_Artifact):
     status: RunStatus = RunStatus.COMPLETED
     converged: bool = True
     mode: str = "steady"
-    kpis: dict[str, float] = Field(default_factory=dict)
-    metrics: dict[str, float] = Field(default_factory=dict)
+    # ``None`` is a legitimate value: a diverged/NaN metric must stay visibly
+    # missing rather than being coerced to a physically meaningful zero.
+    kpis: dict[str, float | None] = Field(default_factory=dict)
+    metrics: dict[str, float | None] = Field(default_factory=dict)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
-    conservation_errors: dict[str, float] = Field(default_factory=dict)
+    conservation_errors: dict[str, float | None] = Field(default_factory=dict)
     bounds_violations: dict[str, Any] = Field(default_factory=dict)
     snes_converged_reason: int | None = None
     step_count: int = 0

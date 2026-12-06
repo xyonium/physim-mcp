@@ -91,11 +91,63 @@ def _safe_token(value: str, *, fallback: str = "mesh") -> str:
 
 
 def _finite_float(value: Any, default: float = 0.0) -> float:
+    """Coerce a value to a finite float *for coordinates/timestamps*.
+
+    Diagnostics deliberately use :func:`_optional_float` instead: a diverged
+    run must never look like it had a perfect (zero) conservation residual.
+    """
     try:
         number = float(value)
     except (TypeError, ValueError):
         return default
     return number if math.isfinite(number) else default
+
+
+def _optional_float(value: Any) -> float | None:
+    """Finite float or ``None`` (JSON ``null``) for NaN/Infinity/garbage."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _sanitize_number_map(
+    values: Mapping[str, Any] | None,
+    *,
+    label: str,
+    warnings: list[str],
+) -> dict[str, float | None]:
+    """Map a metric dict to finite floats / ``None`` and warn about the latter."""
+    sanitized: dict[str, float | None] = {}
+    flagged: list[str] = []
+    for key, value in (values or {}).items():
+        number = _optional_float(value)
+        sanitized[str(key)] = number
+        if number is None:
+            flagged.append(str(key))
+    if flagged:
+        warnings.append(
+            f"{label} contains non-finite values (reported as null): "
+            + ", ".join(sorted(flagged))
+        )
+    return sanitized
+
+
+def _sanitize_tables(tables: Sequence[VizTable], warnings: list[str]) -> None:
+    """Replace NaN/Inf table cells with ``None`` (never a physical zero)."""
+    flagged: set[str] = set()
+    for table in tables:
+        for row in table.rows:
+            for index, value in enumerate(row):
+                if isinstance(value, float) and not math.isfinite(value):
+                    row[index] = None
+                    flagged.add(f"{table.name}.{table.columns[index]}")
+    if flagged:
+        warnings.append(
+            "sweep tables contain non-finite values (reported as null): "
+            + ", ".join(sorted(flagged))
+        )
 
 
 def _coerce_times(times: Sequence[float] | np.ndarray, frames: int) -> list[float]:
@@ -372,7 +424,12 @@ def _exterior_triangles(cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _primitive_geometry(
     cells: Any, n_vertices: int, cell_type_hint: str = ""
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    """Return ``(flat_indices, source_cell_per_primitive, primitive_kind)``."""
+    """Return ``(flat_indices, source_cell_per_primitive, primitive_kind)``.
+
+    ``source_cell_per_primitive`` holds exactly one original cell index per
+    rendered triangle/line/point, so per-cell tags can be mapped to the rendered
+    primitives without silently becoming per-vertex attributes.
+    """
     array = np.asarray(cells, dtype=np.int64)
     if array.size == 0:
         return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.int64), "point"
@@ -384,14 +441,14 @@ def _primitive_geometry(
     source_all = np.arange(n_cells, dtype=np.int64)
 
     if width == 3:
-        return array.reshape(-1).astype(np.uint32), np.repeat(source_all, 3), "triangle"
+        return array.reshape(-1).astype(np.uint32), source_all, "triangle"
     if width == 2:
-        return array.reshape(-1).astype(np.uint32), np.repeat(source_all, 2), "line"
+        return array.reshape(-1).astype(np.uint32), source_all, "line"
     if width == 1:
         return array.reshape(-1).astype(np.uint32), source_all, "point"
     if width == 4 and hint not in {"quad", "quadrilateral", "quadrangle", "quad4"}:
         triangles, sources = _exterior_triangles(array)
-        return triangles.reshape(-1).astype(np.uint32), np.repeat(sources, 3), "triangle"
+        return triangles.reshape(-1).astype(np.uint32), sources, "triangle"
     if width == 4:
         # Two triangles per quadrilateral, same winding as the quad.
         quads = array
@@ -399,7 +456,7 @@ def _primitive_geometry(
         second = quads[:, [0, 2, 3]]
         triangles = np.stack([first, second], axis=1).reshape(-1, 3)
         sources = np.repeat(source_all, 2)
-        return triangles.reshape(-1).astype(np.uint32), np.repeat(sources, 3), "triangle"
+        return triangles.reshape(-1).astype(np.uint32), sources, "triangle"
     # Hexahedra / wedges / prisms / pyramids: no cheap triangulation here, so
     # render their vertices as a point cloud rather than corrupting the scene.
     return (
@@ -427,13 +484,13 @@ def _write_mesh_buffers(
     tag_tokens: np.ndarray | None = None
     if cell_tags is not None:
         tags = np.asarray(cell_tags).reshape(-1)
-        if tags.size:
-            if tags.size > int(source_cells.max(initial=-1)) and source_cells.size:
-                tag_tokens = tags[source_cells]
-            elif tags.size == source_cells.size:
+        if tags.size and source_cells.size:
+            if tags.size == source_cells.size:
                 tag_tokens = tags
+            elif tags.size > int(source_cells.max(initial=-1)):
+                tag_tokens = tags[source_cells]
             elif tags.size == n_vertices:
-                tag_tokens = tags[source_cells] if source_cells.size else tags
+                tag_tokens = tags[source_cells]
 
     vertices_path = viz_dir / f"vertices_{mesh_id}.bin"
     indices_path = viz_dir / f"indices_{mesh_id}.bin"
@@ -622,24 +679,26 @@ def _sweep_series(rows: Sequence[Mapping[str, Any]]) -> list[VizSeries]:
                 kpis.append(name)
     series: list[VizSeries] = []
     for kpi in kpis:
-        pairs = [
-            (row["values"][parameter], row["kpis"][kpi])
-            for row in completed
-            for parameter in parameters[:1]
-            if isinstance(row.get("values"), Mapping)
-            and parameter in row["values"]
-            and isinstance(row.get("kpis"), Mapping)
-            and kpi in row["kpis"]
-            and math.isfinite(float(row["values"][parameter]))
-            and math.isfinite(float(row["kpis"][kpi]))
-        ]
+        pairs: list[tuple[float, float]] = []
+        for row in completed:
+            values = row.get("values")
+            kpi_values = row.get("kpis")
+            if not isinstance(values, Mapping) or not isinstance(kpi_values, Mapping):
+                continue
+            for parameter in parameters[:1]:
+                if parameter not in values or kpi not in kpi_values:
+                    continue
+                x_value = _optional_float(values[parameter])
+                y_value = _optional_float(kpi_values[kpi])
+                if x_value is not None and y_value is not None:
+                    pairs.append((x_value, y_value))
         if len(pairs) >= 2:
             pairs.sort(key=lambda pair: pair[0])
             series.append(
                 VizSeries(
                     name=f"{kpi} vs {parameters[0]}",
-                    x=[float(pair[0]) for pair in pairs],
-                    y=[float(pair[1]) for pair in pairs],
+                    x=[pair[0] for pair in pairs],
+                    y=[pair[1] for pair in pairs],
                     x_label=parameters[0],
                     y_label=kpi,
                     units="",
@@ -649,9 +708,11 @@ def _sweep_series(rows: Sequence[Mapping[str, Any]]) -> list[VizSeries]:
     # multi-parameter LHS sweeps.
     for kpi in kpis:
         values = [
-            float(row["kpis"][kpi])
+            number
             for row in completed
-            if isinstance(row.get("kpis"), Mapping) and kpi in row["kpis"]
+            if isinstance(row.get("kpis"), Mapping)
+            for number in [_optional_float(row["kpis"].get(kpi))]
+            if number is not None
         ]
         if len(values) >= 2:
             series.append(
@@ -744,7 +805,11 @@ def _downloads(
     return downloads
 
 
-def _equations(project: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
+def _equations(
+    project: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    warnings: list[str],
+) -> dict[str, Any]:
     symbolic = project.get("symbolic") if isinstance(project.get("symbolic"), Mapping) else {}
     equations = symbolic.get("equations") if isinstance(symbolic.get("equations"), Mapping) else {}
     dimensionless = (
@@ -759,12 +824,30 @@ def _equations(project: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[s
     manifest_equations = payload.get("equations")
     if isinstance(manifest_equations, Mapping) and manifest_equations:
         equations = {**equations, **manifest_equations}
+    def _finite_entries(
+        source: Mapping[str, Any], label: str
+    ) -> dict[str, float]:
+        clean: dict[str, float] = {}
+        dropped: list[str] = []
+        for key, value in source.items():
+            number = _optional_float(value)
+            if number is None:
+                dropped.append(str(key))
+            else:
+                clean[str(key)] = number
+        if dropped:
+            warnings.append(
+                f"{label} contains non-finite values (omitted): "
+                + ", ".join(sorted(dropped))
+            )
+        return clean
+
     return {
         "latex": {str(key): str(value) for key, value in equations.items()},
-        "dimensionless_numbers": {
-            str(key): _finite_float(value) for key, value in dimensionless.items()
-        },
-        "timescales": {str(key): _finite_float(value) for key, value in timescales.items()},
+        "dimensionless_numbers": _finite_entries(
+            dimensionless, "dimensionless_numbers"
+        ),
+        "timescales": _finite_entries(timescales, "timescales"),
         "active_simplifications": list(symbolic.get("physics_reductions") or []),
     }
 
@@ -1025,9 +1108,11 @@ def _render_curves_snapshot(
         kpi_axis = axes[0, 1]
         kpis = bundle.diagnostics.get("kpis") or {}
         finite_kpis = {
-            str(name): _finite_float(value)
+            str(name): float(value)
             for name, value in kpis.items()
-            if math.isfinite(_finite_float(value))
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
         }
         if finite_kpis:
             names = list(finite_kpis)[:8]
@@ -1083,11 +1168,17 @@ def _render_curves_snapshot(
                 for row in bundle.diagnostics.get("sweep", {}).get("pareto_frontier", [])
                 if isinstance(row, Mapping) and str(row.get("index", "")).lstrip("-").isdigit()
             }
-            xs = [float(row["values"][parameter]) for row in completed]
-            ys = [float(row["kpis"][kpi]) for row in completed]
+            plottable = [
+                row
+                for row in completed
+                if _optional_float(row["values"].get(parameter)) is not None
+                and _optional_float(row["kpis"].get(kpi)) is not None
+            ]
+            xs = [float(row["values"][parameter]) for row in plottable]
+            ys = [float(row["kpis"][kpi]) for row in plottable]
             colors = [
                 "#f472b6" if int(row.get("index", -1)) in frontier_indices else "#38bdf8"
-                for row in completed
+                for row in plottable
             ]
             sweep_axis.scatter(xs, ys, c=colors, s=36, edgecolors="#0b1220")
             sweep_axis.set_title(
@@ -1172,10 +1263,16 @@ def _render_curves_snapshot(
             pareto_axis.set_xlabel(objective_names[0], color="#cbd5f5", fontsize=8)
             pareto_axis.set_ylabel(objective_names[1], color="#cbd5f5", fontsize=8)
         else:
-            conservation = bundle.diagnostics.get("conservation_errors") or {}
+            conservation = {
+                name: value
+                for name, value in (bundle.diagnostics.get("conservation_errors") or {}).items()
+                if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            }
             if conservation:
                 labels = list(conservation)[:6]
-                values = [abs(_finite_float(conservation[name])) for name in labels]
+                values = [abs(float(conservation[name])) for name in labels]
                 pareto_axis.barh(
                     range(len(labels)), values, color="#facc15", height=0.55
                 )
@@ -1274,7 +1371,9 @@ def build_viz_bundle(
         or getattr(manifest, "pareto_objectives", None)
         or []
     )
+    nonfinite_warnings: list[str] = []
     tables = _sweep_tables(sweep_rows, sensitivities, frontier, ranking)
+    _sanitize_tables(tables, nonfinite_warnings)
     if tables:
         _write_sweep_csv(viz_dir, tables[0])
 
@@ -1438,23 +1537,33 @@ def build_viz_bundle(
         x_values = _coerce_times(scalar_times, len(values))
         if len(x_values) != len(values):
             x_values = [float(index) for index in range(len(values))]
-        scalar_series.append(
-            VizSeries(
-                name=str(name),
-                x=[float(value) for value in x_values],
-                y=[_finite_float(value) for value in values],
-                x_label="t [s]" if scalar_times.size else "frame",
-                y_label=str(name),
-                units=str(entry.get("units") or ""),
+        pairs = [
+            (float(x_value), float(y_value))
+            for x_value, y_value in zip(x_values, values)
+            if math.isfinite(float(x_value)) and math.isfinite(float(y_value))
+        ]
+        if len(pairs) != len(values):
+            nonfinite_warnings.append(
+                f"observable {name} contains non-finite samples (omitted)"
             )
-        )
+        if pairs:
+            scalar_series.append(
+                VizSeries(
+                    name=str(name),
+                    x=[pair[0] for pair in pairs],
+                    y=[pair[1] for pair in pairs],
+                    x_label="t [s]" if scalar_times.size else "frame",
+                    y_label=str(name),
+                    units=str(entry.get("units") or ""),
+                )
+            )
     bundle.series.extend(scalar_series)
     bundle.series.extend(_sweep_series(sweep_rows))
     observables_csv = _write_observables_csv(viz_dir, scalar_series)
 
     bundle.tables.extend(tables)
     project = _project_record(project_dir)
-    bundle.equations = _equations(project, manifest_payload)
+    bundle.equations = _equations(project, manifest_payload, nonfinite_warnings)
     bundle.hashes = _hashes(project, manifest)
     downloads = _downloads(
         project_dir,
@@ -1469,12 +1578,17 @@ def build_viz_bundle(
     bundle.diagnostics = {
         "mode": manifest.mode,
         "converged": manifest.converged,
-        "kpis": {str(key): _finite_float(value) for key, value in manifest.kpis.items()},
-        "metrics": {str(key): _finite_float(value) for key, value in manifest.metrics.items()},
-        "conservation_errors": {
-            str(key): _finite_float(value)
-            for key, value in manifest.conservation_errors.items()
-        },
+        "kpis": _sanitize_number_map(
+            manifest.kpis, label="kpis", warnings=nonfinite_warnings
+        ),
+        "metrics": _sanitize_number_map(
+            manifest.metrics, label="metrics", warnings=nonfinite_warnings
+        ),
+        "conservation_errors": _sanitize_number_map(
+            manifest.conservation_errors,
+            label="conservation_errors",
+            warnings=nonfinite_warnings,
+        ),
         "bounds_violations": dict(manifest.bounds_violations or {}),
         "mesh_quality": (manifest.diagnostics or {}).get("mesh_quality", {}),
         "geometry": {
@@ -1493,7 +1607,10 @@ def build_viz_bundle(
                 else {},
             },
         },
-        "warnings": list(manifest.warnings or []) + hash_warnings + archive_warnings,
+        "warnings": list(manifest.warnings or [])
+        + hash_warnings
+        + archive_warnings
+        + nonfinite_warnings,
         "hash_warnings": hash_warnings,
         "field_archives": str(fields_dir.relative_to(run_dir)) if fields_dir.is_relative_to(run_dir) else str(fields_dir),
         "source_point": point_dir.name if point_dir is not None else None,
@@ -1674,10 +1791,21 @@ def bundle_payload(bundle: VizBundle, project_dir: Path | str) -> dict[str, Any]
 
 
 def load_bundle(project_dir: Path | str, run_id: str | None = None) -> VizBundle | None:
-    """Load a persisted ``viz/viz_bundle.json`` if it is complete and current.
+    """Load a persisted ``viz/viz_bundle.json`` only while it is still valid.
 
-    Returns ``None`` when the file is absent, for another run, or references
-    buffers that no longer exist, so callers can transparently rebuild.
+    Reuse is gated on the *current* run state, not just on file existence:
+
+    * the run manifest must still be ``COMPLETED``/``PARTIAL`` and its
+      ``spec_hash``/``mesh_hash`` must still match ``project.json`` (the same
+      gate :func:`build_viz_bundle` applies), otherwise
+      :class:`ManifestIncompleteError` is raised — a stale cache is never served;
+    * the cached bundle's hashes and status must match the revalidated manifest;
+    * every referenced buffer must exist and have exactly the expected byte
+      length (``n_vertices * 3 * 4`` vertices, ``n_cells * 3|2 * 4`` indices,
+      ``frames * n_vertices * 4`` fields).
+
+    Returns ``None`` for a missing/corrupt cache or a buffer-size mismatch so
+    callers can transparently rebuild; raises for an invalidated run.
     """
     project_dir = Path(project_dir)
     path = project_dir / VIZ_DIRNAME / "viz_bundle.json"
@@ -1687,27 +1815,74 @@ def load_bundle(project_dir: Path | str, run_id: str | None = None) -> VizBundle
         payload = read_json(path)
     except (json.JSONDecodeError, OSError, ValueError):
         return None
-    if run_id is not None and payload.get("run_id") != run_id:
+    cached_run = str(payload.get("run_id") or "")
+    if run_id is not None and cached_run != str(run_id):
         return None
+    resolved_run = str(run_id) if run_id is not None else cached_run
+    if not resolved_run:
+        return None
+
+    # 1. Revalidate the manifest (status + hashes against project.json).
+    manifest, run_dir, _ = _load_manifest(project_dir, resolved_run)
+    _check_project_hashes(project_dir, manifest, run_dir)
+
     try:
         bundle = VizBundle.model_validate(payload)
     except Exception:
         return None
-    for mesh in bundle.meshes.values():
-        for value in (mesh.vertices, mesh.indices, mesh.cell_tags):
-            if value is None:
-                continue
-            candidate = Path(value)
-            if not candidate.is_absolute():
-                candidate = project_dir / candidate
-            if not candidate.is_file():
-                return None
-    for field in bundle.fields:
-        if field.data is None:
-            continue
-        candidate = Path(field.data)
+    if bundle.status != manifest.status:
+        return None
+
+    # 2. The cached hashes must still describe the manifest/project pair.
+    project = _project_record(project_dir)
+    expected_hashes = _hashes(project, manifest)
+    cached_hashes = dict(bundle.hashes or {})
+    for key in ("spec_hash", "mesh_hash"):
+        expected_value = str(expected_hashes.get(key) or "")
+        cached_value = str(cached_hashes.get(key) or "")
+        if expected_value and cached_value != expected_value:
+            raise ManifestIncompleteError(
+                f"cached visualization bundle for run {resolved_run!r} is stale: "
+                f"{key} {cached_value!r} does not match the current run {key} "
+                f"{expected_value!r}"
+            )
+        if not expected_value and cached_value:
+            return None  # cannot prove the cache matches; rebuild
+
+    def _cache_file(value: Any) -> Path | None:
+        if value in (None, ""):
+            return None
+        candidate = Path(str(value))
         if not candidate.is_absolute():
             candidate = project_dir / candidate
-        if not candidate.is_file():
+        return candidate
+
+    # 3. Every referenced buffer must exist with the exact expected length.
+    for mesh in bundle.meshes.values():
+        vertices = _cache_file(mesh.vertices)
+        indices = _cache_file(mesh.indices)
+        if vertices is None or indices is None:
             return None
+        if not vertices.is_file() or not indices.is_file():
+            return None
+        if mesh.n_vertices > 0 and vertices.stat().st_size != mesh.n_vertices * 3 * 4:
+            return None
+        per_primitive = {"triangle": 3, "line": 2}.get(mesh.cell_type, 1)
+        if mesh.n_cells > 0 and indices.stat().st_size != mesh.n_cells * per_primitive * 4:
+            return None
+        if mesh.cell_tags is not None:
+            tags = _cache_file(mesh.cell_tags)
+            if tags is None or not tags.is_file():
+                return None
+            if mesh.n_cells > 0 and tags.stat().st_size != mesh.n_cells * 4:
+                return None
+    for field in bundle.fields:
+        data = _cache_file(field.data)
+        if data is None or not data.is_file():
+            return None
+        mesh = bundle.meshes.get(field.mesh_id)
+        if mesh is not None and mesh.n_vertices > 0:
+            expected = field.frames * mesh.n_vertices * 4
+            if data.stat().st_size != expected:
+                return None
     return bundle

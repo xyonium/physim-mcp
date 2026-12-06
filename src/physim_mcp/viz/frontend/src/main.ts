@@ -43,6 +43,10 @@ interface BundleResponse {
 }
 
 let currentScene: ViewerScene | null = null;
+/** Teardown for window-level listeners/timers owned by the active view. */
+let activeCleanup: (() => void) | null = null;
+/** Bumped on every render so a slow bundle load cannot update a newer view. */
+let renderGeneration = 0;
 let statusTimer: number | undefined;
 
 // ---------------------------------------------------------------------------
@@ -282,11 +286,22 @@ function shellHtml(options: RenderOptions, bundle: BundlePayload): string {
   </div>`;
 }
 
-function renderApp(bundle: BundlePayload, resources: ResourceSet, options: RenderOptions): void {
+function disposeActiveView(): void {
+  if (activeCleanup) {
+    activeCleanup();
+    activeCleanup = null;
+  }
   if (currentScene) {
     currentScene.dispose();
     currentScene = null;
   }
+}
+
+function renderApp(bundle: BundlePayload, resources: ResourceSet, options: RenderOptions): void {
+  // Every project/run switch must retire the previous interval, keydown
+  // listener and WebGL resources before the DOM is replaced.
+  disposeActiveView();
+  const generation = ++renderGeneration;
   const root = document.getElementById("app");
   if (!root) return;
   root.innerHTML = shellHtml(options, bundle);
@@ -327,14 +342,18 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
   let scene: ViewerScene;
   try {
     scene = new ViewerScene(host, bundle, resources, {
-      onProbe: (probe) => showProbe(probe),
+      onProbe: (probe) => {
+        if (generation === renderGeneration) showProbe(probe);
+      },
       onTimeline: (timeline) => {
+        if (generation !== renderGeneration) return;
         const slider = byId<HTMLInputElement>("timeline-range");
         slider.max = String(Math.max(timeline.frames - 1, 0));
         slider.step = timeline.frames > 1 ? "0.02" : "1";
         slider.disabled = timeline.frames <= 1;
       },
       onColorbar: (info) => {
+        if (generation !== renderGeneration) return;
         byId("colorbar-name").textContent = info.name;
         byId("colorbar-units").textContent = info.units ? `[${info.units}]` : "";
         byId<HTMLElement>("colorbar-gradient").style.background = colormapCss(info.colormap);
@@ -343,7 +362,9 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
         byId("colorbar-frame").textContent = info.frameLabel;
         byId("time-readout").textContent = info.frameLabel;
       },
-      onStatus: (message) => showStatus(message),
+      onStatus: (message) => {
+        if (generation === renderGeneration) showStatus(message);
+      },
     });
   } catch (error) {
     byId("viewer-loading").textContent = `WebGL is unavailable: ${(error as Error).message}`;
@@ -355,6 +376,7 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
   void scene
     .load()
     .then(() => {
+      if (generation !== renderGeneration) return;
       byId("viewer-loading").hidden = true;
       const slider = byId<HTMLInputElement>("timeline-range");
       slider.max = String(Math.max(scene.frameCount - 1, 0));
@@ -370,6 +392,7 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
       }
     })
     .catch((error: Error) => {
+      if (generation !== renderGeneration) return;
       byId("viewer-loading").textContent = `Viewer failed: ${error.message}`;
     });
 }
@@ -469,13 +492,13 @@ function wireControls(
   byId<HTMLInputElement>("loop-toggle").addEventListener("change", (event) => {
     scene.setLoop((event.target as HTMLInputElement).checked);
   });
-  window.setInterval(() => {
+  const playbackInterval = window.setInterval(() => {
     if (!currentScene) return;
     if (playing) {
       slider.value = String(currentScene.currentFrame);
     }
   }, 90);
-  window.addEventListener("keydown", (event) => {
+  const onKeyDown = (event: KeyboardEvent): void => {
     const target = event.target as HTMLElement | null;
     if (target && /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) return;
     if (event.code === "Space") {
@@ -488,7 +511,12 @@ function wireControls(
       setPlaying(false);
       scene.setFrame(scene.currentFrame - 1);
     }
-  });
+  };
+  window.addEventListener("keydown", onKeyDown);
+  activeCleanup = () => {
+    window.clearInterval(playbackInterval);
+    window.removeEventListener("keydown", onKeyDown);
+  };
 
   const projectSelect = document.getElementById("project-select") as HTMLSelectElement | null;
   const runSelect = document.getElementById("run-select") as HTMLSelectElement | null;
@@ -543,7 +571,7 @@ async function exportReport(
       `Offline report ready · ${size} MB · <a href="${url}" download="report.html">download</a>`,
     );
   } catch (error) {
-    showToast(`Export failed: ${(error as Error).message}`, true);
+    showToast(`Export failed: ${escapeHtml((error as Error).message)}`, true);
   } finally {
     button.disabled = false;
     button.textContent = original;
@@ -616,7 +644,7 @@ function showProbe(probe: ProbeInfo | null): void {
   const value =
     probe.value === null
       ? "no field"
-      : `${formatNumber(probe.value)}${probe.units ? ` ${probe.units}` : ""}`;
+      : `${formatNumber(probe.value)}${probe.units ? ` ${escapeHtml(probe.units)}` : ""}`;
   const position = probe.position.map((value) => formatNumber(value)).join(", ");
   readout.innerHTML = `<b>${escapeHtml(probe.fieldName || probe.meshLabel)}</b> = ${value}<span class="probe-meta">${escapeHtml(
     probe.meshLabel,

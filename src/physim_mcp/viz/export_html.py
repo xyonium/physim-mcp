@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import html as html_module
 import json
 import math
 import os
@@ -541,7 +542,11 @@ def export_standalone_html(
     javascript, raw_css, fonts = _load_assets(static_dir)
     app_payload = _gzip_b64(javascript)
     static_size = len(app_payload)
-    title = f"PhySim · {payload.get('project_id') or project_dir.name} · {resolved_run}"
+    project_label = html_module.escape(
+        str(payload.get("project_id") or project_dir.name), quote=True
+    )
+    run_label = html_module.escape(str(resolved_run), quote=True)
+    title = f"PhySim · {project_label} · {run_label}"
     html_path = project_dir / "viz" / "report.html"
     html_path.parent.mkdir(parents=True, exist_ok=True)
 

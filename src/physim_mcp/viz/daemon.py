@@ -470,12 +470,14 @@ def create_app(workspace_root: Path | str, *, token: str = "") -> FastAPI:
                 status_code=404,
                 detail=f"project {project_id!r} has no completed runs to visualize",
             )
-        bundle = None if force else load_bundle(project_dir, resolved_run)
-        if bundle is None:
-            try:
+        try:
+            # A cached bundle is only reusable while its manifest/hash gate is
+            # still valid; load_bundle raises for an invalidated run.
+            bundle = None if force else load_bundle(project_dir, resolved_run)
+            if bundle is None:
                 bundle, _ = build_viz_bundle(project_dir, resolved_run)
-            except ManifestIncompleteError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ManifestIncompleteError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         payload = bundle_payload(bundle, project_dir)
         state["revision"] = int(state["revision"]) + 1
         state["project_id"] = project_id

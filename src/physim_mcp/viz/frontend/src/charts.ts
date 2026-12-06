@@ -1,13 +1,21 @@
 /**
  * Charts & analysis panel: Plotly-free interactive SVG charts.
  *
- * The brief allows either ``plotly.js-dist-min`` or "a clean lightweight
+ * The design brief allows either ``plotly.js-dist-min`` or "a clean lightweight
  * SVG/Canvas interactive chart".  The SVG implementation keeps the committed
  * static bundle (and therefore an offline ``report.html``) small enough to honour
- * a sub-megabyte export budget, while still providing axes, grids, legends,
- * hover tooltips, a sweep heatmap/scatter and a Pareto frontier.
+ * a sub-megabyte export budget, while still providing a genuinely interactive
+ * experience:
  *
- * KaTeX renders the symbolic equations and the dimensionless-number table.
+ * * observables: axes, grids, legend, hover crosshair + tooltip;
+ * * sweep: 2-D heatmap or 1-D scatter with hover highlight, rich tooltip,
+ *   click-to-pin inspection card, wheel zoom, drag pan and double-click/reset;
+ * * Pareto frontier: same interactions with muted design points and an
+ *   emphasised frontier.
+ *
+ * All tooltip/inspection content is built with ``document.createElement`` and
+ * ``textContent`` — never ``innerHTML`` — so solver-supplied names cannot inject
+ * markup.  KaTeX renders the symbolic equations.
  */
 
 import katex from "katex";
@@ -89,19 +97,136 @@ function withDomain(values: number[]): [number, number] {
   return [low, high];
 }
 
-interface PlotFrame {
+// ---------------------------------------------------------------------------
+// Canvas + axes
+// ---------------------------------------------------------------------------
+interface PlotCanvas {
   svg: SVGSVGElement;
   plot: SVGGElement;
   width: number;
   height: number;
-  x: (value: number) => number;
-  y: (value: number) => number;
-  xDomain: [number, number];
-  yDomain: [number, number];
   left: number;
   top: number;
   innerWidth: number;
   innerHeight: number;
+}
+
+interface Axes {
+  x: (value: number) => number;
+  y: (value: number) => number;
+}
+
+interface PlotFrame extends PlotCanvas, Axes {
+  xDomain: [number, number];
+  yDomain: [number, number];
+}
+
+function createCanvas(host: HTMLElement, title: string | undefined, height: number): PlotCanvas {
+  const width = 660;
+  const margin = { top: title ? 34 : 18, right: 18, bottom: 46, left: 62 };
+  const innerWidth = width - margin.left - margin.right;
+  const innerHeight = height - margin.top - margin.bottom;
+  const svg = svgElement("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": `${title ?? "analysis"} chart`,
+  });
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  if (title) {
+    const titleElement = svgElement("text", { x: 16, y: 21, class: "chart-title" });
+    titleElement.textContent = title;
+    svg.appendChild(titleElement);
+  }
+  const plot = svgElement("g", {
+    transform: `translate(${margin.left} ${margin.top})`,
+  });
+  svg.appendChild(plot);
+  host.appendChild(svg);
+  return {
+    svg,
+    plot,
+    width,
+    height,
+    left: margin.left,
+    top: margin.top,
+    innerWidth,
+    innerHeight,
+  };
+}
+
+/** Draw grid, ticks and axis labels into an already-cleared plot group. */
+function drawAxes(
+  canvas: PlotCanvas,
+  xDomain: [number, number],
+  yDomain: [number, number],
+  xLabel: string,
+  yLabel: string,
+): Axes {
+  const x = (value: number): number =>
+    ((value - xDomain[0]) / (xDomain[1] - xDomain[0] || 1)) * canvas.innerWidth;
+  const y = (value: number): number =>
+    canvas.innerHeight -
+    ((value - yDomain[0]) / (yDomain[1] - yDomain[0] || 1)) * canvas.innerHeight;
+  for (const value of ticks(yDomain, 5)) {
+    const position = y(value);
+    canvas.plot.appendChild(
+      svgElement("line", {
+        x1: 0,
+        x2: canvas.innerWidth,
+        y1: position,
+        y2: position,
+        class: "chart-grid",
+      }),
+    );
+    const label = svgElement("text", {
+      x: -10,
+      y: position + 4,
+      class: "chart-tick",
+      "text-anchor": "end",
+    });
+    label.textContent = formatNumber(value);
+    canvas.plot.appendChild(label);
+  }
+  for (const value of ticks(xDomain, 6)) {
+    const position = x(value);
+    canvas.plot.appendChild(
+      svgElement("line", {
+        x1: position,
+        x2: position,
+        y1: 0,
+        y2: canvas.innerHeight,
+        class: "chart-grid",
+      }),
+    );
+    const label = svgElement("text", {
+      x: position,
+      y: canvas.innerHeight + 18,
+      class: "chart-tick",
+      "text-anchor": "middle",
+    });
+    label.textContent = formatNumber(value);
+    canvas.plot.appendChild(label);
+  }
+  const xTitle = svgElement("text", {
+    x: canvas.innerWidth / 2,
+    y: canvas.innerHeight + 38,
+    class: "chart-axis-label",
+    "text-anchor": "middle",
+  });
+  xTitle.textContent = xLabel;
+  canvas.plot.appendChild(xTitle);
+  const yTitle = svgElement("text", {
+    x: -42,
+    y: canvas.innerHeight / 2,
+    class: "chart-axis-label",
+    "text-anchor": "middle",
+    transform: `rotate(-90 -42 ${canvas.innerHeight / 2})`,
+  });
+  yTitle.textContent = yLabel;
+  canvas.plot.appendChild(yTitle);
+  return { x, y };
 }
 
 function createPlot(
@@ -115,110 +240,14 @@ function createPlot(
     title?: string;
   },
 ): PlotFrame {
-  const width = 660;
-  const height = options.height ?? 280;
-  const margin = { top: options.title ? 34 : 18, right: 18, bottom: 46, left: 62 };
-  const innerWidth = width - margin.left - margin.right;
-  const innerHeight = height - margin.top - margin.bottom;
-  const svg = svgElement("svg", {
-    viewBox: `0 0 ${width} ${height}`,
-    class: "chart-svg",
-    role: "img",
-    "aria-label": `${options.title ?? options.yLabel} chart`,
-  });
-  svg.style.width = "100%";
-  svg.style.height = "auto";
-  if (options.title) {
-    const title = svgElement("text", {
-      x: 16,
-      y: 21,
-      class: "chart-title",
-    });
-    title.textContent = options.title;
-    svg.appendChild(title);
-  }
-  const plot = svgElement("g", {
-    transform: `translate(${margin.left} ${margin.top})`,
-  });
-  svg.appendChild(plot);
-  const x = (value: number): number =>
-    ((value - options.xDomain[0]) / (options.xDomain[1] - options.xDomain[0] || 1)) * innerWidth;
-  const y = (value: number): number =>
-    innerHeight -
-    ((value - options.yDomain[0]) / (options.yDomain[1] - options.yDomain[0] || 1)) * innerHeight;
-
-  // grid + y ticks
-  for (const value of ticks(options.yDomain, 5)) {
-    const yPosition = y(value);
-    plot.appendChild(
-      svgElement("line", {
-        x1: 0,
-        x2: innerWidth,
-        y1: yPosition,
-        y2: yPosition,
-        class: "chart-grid",
-      }),
-    );
-    const label = svgElement("text", {
-      x: -10,
-      y: yPosition + 4,
-      class: "chart-tick",
-      "text-anchor": "end",
-    });
-    label.textContent = formatNumber(value);
-    plot.appendChild(label);
-  }
-  for (const value of ticks(options.xDomain, 6)) {
-    const xPosition = x(value);
-    plot.appendChild(
-      svgElement("line", {
-        x1: xPosition,
-        x2: xPosition,
-        y1: 0,
-        y2: innerHeight,
-        class: "chart-grid",
-      }),
-    );
-    const label = svgElement("text", {
-      x: xPosition,
-      y: innerHeight + 18,
-      class: "chart-tick",
-      "text-anchor": "middle",
-    });
-    label.textContent = formatNumber(value);
-    plot.appendChild(label);
-  }
-  const xLabel = svgElement("text", {
-    x: innerWidth / 2,
-    y: innerHeight + 38,
-    class: "chart-axis-label",
-    "text-anchor": "middle",
-  });
-  xLabel.textContent = options.xLabel;
-  plot.appendChild(xLabel);
-  const yLabel = svgElement("text", {
-    x: -42,
-    y: innerHeight / 2,
-    class: "chart-axis-label",
-    "text-anchor": "middle",
-    transform: `rotate(-90 -42 ${innerHeight / 2})`,
-  });
-  yLabel.textContent = options.yLabel;
-  plot.appendChild(yLabel);
-  host.replaceChildren(svg);
+  host.replaceChildren();
+  const canvas = createCanvas(host, options.title, options.height ?? 280);
+  const axes = drawAxes(canvas, options.xDomain, options.yDomain, options.xLabel, options.yLabel);
   return {
-    svg,
-    plot,
-    width,
-    height,
-    x,
-    y,
+    ...canvas,
+    ...axes,
     xDomain: options.xDomain,
     yDomain: options.yDomain,
-    left: margin.left,
-    top: margin.top,
-    innerWidth,
-    innerHeight,
   };
 }
 
@@ -267,6 +296,27 @@ function addLegend(host: HTMLElement, names: string[]): void {
   host.appendChild(legend);
 }
 
+function placeholder(message: string): HTMLElement {
+  const element = document.createElement("p");
+  element.className = "chart-empty";
+  element.textContent = message;
+  return element;
+}
+
+function appendTooltipRow(container: HTMLElement, label: string, value: string): void {
+  const row = document.createElement("div");
+  row.className = "tooltip-row";
+  const name = document.createElement("span");
+  name.textContent = label;
+  const content = document.createElement("b");
+  content.textContent = value;
+  row.append(name, content);
+  container.appendChild(row);
+}
+
+// ---------------------------------------------------------------------------
+// Observable time-series chart
+// ---------------------------------------------------------------------------
 /** Interactive multi-series line chart (observable time series). */
 export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): void {
   const scalar = allSeries.filter(
@@ -299,7 +349,7 @@ export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): v
   frame.plot.appendChild(crosshair);
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
-  tooltip.style.display = "none";
+  tooltip.hidden = true;
   host.appendChild(tooltip);
   const surface = svgElement("rect", {
     x: 0,
@@ -320,31 +370,454 @@ export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): v
     crosshair.setAttribute("x1", String(frame.x(xValue)));
     crosshair.setAttribute("x2", String(frame.x(xValue)));
     crosshair.style.display = "";
-    const rows = series
-      .map((item) => {
-        const itemIndex = nearestIndex(item.x, xValue);
-        return `${item.name}: <b>${formatNumber(item.y[itemIndex])}</b>`;
-      })
-      .join("<br/>");
-    tooltip.innerHTML = `<span class="tooltip-x">${formatNumber(xValue)}</span><br/>${rows}`;
-    tooltip.style.display = "block";
-    tooltip.style.left = `${event.clientX - rect.left + 14}px`;
-    tooltip.style.top = `${event.clientY - rect.top + 12}px`;
+    tooltip.replaceChildren();
+    const heading = document.createElement("div");
+    heading.className = "tooltip-heading";
+    heading.textContent = formatNumber(xValue);
+    tooltip.appendChild(heading);
+    for (const item of series) {
+      const itemIndex = nearestIndex(item.x, xValue);
+      appendTooltipRow(tooltip, item.name, formatNumber(item.y[itemIndex]));
+    }
+    tooltip.hidden = false;
+    const hostRect = host.getBoundingClientRect();
+    tooltip.style.left = `${Math.min(event.clientX - hostRect.left + 14, host.clientWidth - 220)}px`;
+    tooltip.style.top = `${event.clientY - hostRect.top + 12}px`;
   });
   surface.addEventListener("pointerleave", () => {
     crosshair.style.display = "none";
-    tooltip.style.display = "none";
+    tooltip.hidden = true;
   });
   addLegend(host, series.map((item) => item.name));
 }
 
-function placeholder(message: string): HTMLElement {
-  const element = document.createElement("p");
-  element.className = "chart-empty";
-  element.textContent = message;
-  return element;
+// ---------------------------------------------------------------------------
+// Interactive sweep / Pareto chart engine
+// ---------------------------------------------------------------------------
+interface ChartDatum {
+  key: string;
+  x: number;
+  y: number;
+  title: string;
+  details: Array<[string, string]>;
+  accent?: boolean;
 }
 
+interface HeatCell extends ChartDatum {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+  value: number;
+}
+
+interface InteractiveChartSpec {
+  host: HTMLElement;
+  title: string;
+  xLabel: string;
+  yLabel: string;
+  height?: number;
+  primary: ChartDatum[];
+  background?: ChartDatum[];
+  heatmap?: { cells: HeatCell[]; low: number; high: number };
+  legend: string[];
+  connectPrimary?: boolean;
+}
+
+function heatColor(ratio: number): string {
+  const clamped = Math.min(Math.max(ratio, 0), 1);
+  const red = Math.round(68 + clamped * (253 - 68));
+  const green = Math.round(1 + clamped * (231 - 1));
+  const blue = Math.round(84 + clamped * (37 - 84));
+  return `rgb(${red} ${green} ${blue})`;
+}
+
+const MIN_DOMAIN_SPAN = 1e-30;
+
+function zoomDomain(
+  domain: [number, number],
+  center: number,
+  factor: number,
+): [number, number] {
+  const next: [number, number] = [
+    center - (center - domain[0]) * factor,
+    center + (domain[1] - center) * factor,
+  ];
+  const span = next[1] - next[0];
+  if (!Number.isFinite(span) || span <= MIN_DOMAIN_SPAN) return domain;
+  return next;
+}
+
+function renderInteractiveChart(spec: InteractiveChartSpec): void {
+  const host = spec.host;
+  host.replaceChildren();
+  const canvas = createCanvas(host, spec.title, spec.height ?? 300);
+  const cellColorRange = spec.heatmap;
+
+  const allPoints = [...(spec.background ?? []), ...spec.primary];
+  const hasCells = Boolean(cellColorRange && cellColorRange.cells.length);
+  const initialX: [number, number] = hasCells
+    ? [
+        Math.min(...cellColorRange!.cells.map((cell) => cell.x0)),
+        Math.max(...cellColorRange!.cells.map((cell) => cell.x1)),
+      ]
+    : withDomain(allPoints.map((datum) => datum.x));
+  const initialY: [number, number] = hasCells
+    ? [
+        Math.min(...cellColorRange!.cells.map((cell) => cell.y0)),
+        Math.max(...cellColorRange!.cells.map((cell) => cell.y1)),
+      ]
+    : withDomain(allPoints.map((datum) => datum.y));
+
+  let xDomain: [number, number] = [initialX[0], initialX[1]];
+  let yDomain: [number, number] = [initialY[0], initialY[1]];
+  let hoveredKey: string | null = null;
+  let pinnedKey: string | null = null;
+  let axes: Axes = { x: () => 0, y: () => 0 };
+  const elements = new Map<string, SVGElement>();
+  const isHeatmap = Boolean(cellColorRange && hasCells);
+  let dragging = false;
+  let dragMoved = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragDomains: { x: [number, number]; y: [number, number] } | null = null;
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "chart-toolbar";
+  const hint = document.createElement("span");
+  hint.className = "chart-hint";
+  hint.textContent = "Wheel zooms · drag pans · click inspects · double-click resets";
+  const resetButton = document.createElement("button");
+  resetButton.type = "button";
+  resetButton.className = "chart-reset";
+  resetButton.textContent = "Reset view";
+  toolbar.append(hint, resetButton);
+  host.appendChild(toolbar);
+
+  const tooltip = document.createElement("div");
+  tooltip.className = "chart-tooltip";
+  tooltip.hidden = true;
+  host.appendChild(tooltip);
+
+  const inspect = document.createElement("div");
+  inspect.className = "chart-inspect";
+  inspect.hidden = true;
+  host.appendChild(inspect);
+
+  function applyHighlight(): void {
+    for (const element of elements.values()) {
+      element.classList.remove("chart-point-active", "chart-cell-active");
+    }
+    const key = hoveredKey ?? pinnedKey;
+    if (!key) return;
+    const element = elements.get(key);
+    if (!element) return;
+    element.classList.add(isHeatmap ? "chart-cell-active" : "chart-point-active");
+  }
+
+  function renderInspect(datum: ChartDatum | null): void {
+    inspect.replaceChildren();
+    if (!datum) {
+      inspect.hidden = true;
+      return;
+    }
+    const head = document.createElement("div");
+    head.className = "chart-inspect-head";
+    const title = document.createElement("span");
+    title.className = "chart-inspect-title";
+    title.textContent = datum.title;
+    const badge = document.createElement("span");
+    badge.className = `chart-inspect-badge${datum.accent ? " accent" : ""}`;
+    badge.textContent = datum.accent ? "Pareto-optimal" : "design point";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "chart-inspect-clear";
+    clear.textContent = "Clear";
+    clear.addEventListener("click", () => {
+      pinnedKey = null;
+      renderInspect(null);
+      applyHighlight();
+    });
+    head.append(title, badge, clear);
+    const grid = document.createElement("div");
+    grid.className = "chart-inspect-grid";
+    for (const [label, value] of datum.details) {
+      const keyElement = document.createElement("span");
+      keyElement.className = "inspect-key";
+      keyElement.textContent = label;
+      const valueElement = document.createElement("span");
+      valueElement.className = "inspect-value";
+      valueElement.textContent = value;
+      grid.append(keyElement, valueElement);
+    }
+    inspect.append(head, grid);
+    inspect.hidden = false;
+  }
+
+  function showTooltip(datum: ChartDatum, event: PointerEvent): void {
+    tooltip.replaceChildren();
+    const title = document.createElement("div");
+    title.className = "chart-tooltip-title";
+    title.textContent = datum.title;
+    tooltip.appendChild(title);
+    if (datum.accent) {
+      const badge = document.createElement("span");
+      badge.className = "chart-tooltip-badge";
+      badge.textContent = "Pareto-optimal";
+      tooltip.appendChild(badge);
+    }
+    for (const [label, value] of datum.details) {
+      appendTooltipRow(tooltip, label, value);
+    }
+    tooltip.hidden = false;
+    const hostRect = host.getBoundingClientRect();
+    tooltip.style.left = `${Math.max(
+      0,
+      Math.min(event.clientX - hostRect.left + 14, host.clientWidth - 230),
+    )}px`;
+    tooltip.style.top = `${Math.max(event.clientY - hostRect.top + 12, 0)}px`;
+  }
+
+  interface LocalPoint {
+    px: number;
+    py: number;
+    dataX: number;
+    dataY: number;
+  }
+
+  function localPointer(event: PointerEvent | WheelEvent): LocalPoint | null {
+    const rect = canvas.svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const svgX = ((event.clientX - rect.left) / rect.width) * canvas.width;
+    const svgY = ((event.clientY - rect.top) / rect.height) * canvas.height;
+    const px = svgX - canvas.left;
+    const py = svgY - canvas.top;
+    if (
+      px < -4 ||
+      py < -4 ||
+      px > canvas.innerWidth + 4 ||
+      py > canvas.innerHeight + 4
+    ) {
+      return null;
+    }
+    return {
+      px,
+      py,
+      dataX: xDomain[0] + (px / canvas.innerWidth) * (xDomain[1] - xDomain[0]),
+      dataY: yDomain[1] - (py / canvas.innerHeight) * (yDomain[1] - yDomain[0]),
+    };
+  }
+
+  function hitTest(point: LocalPoint): ChartDatum | null {
+    if (isHeatmap && cellColorRange) {
+      const cell = cellColorRange.cells.find(
+        (candidate) =>
+          point.dataX >= Math.min(candidate.x0, candidate.x1) &&
+          point.dataX <= Math.max(candidate.x0, candidate.x1) &&
+          point.dataY >= Math.min(candidate.y0, candidate.y1) &&
+          point.dataY <= Math.max(candidate.y0, candidate.y1),
+      );
+      return cell ?? null;
+    }
+    let best: ChartDatum | null = null;
+    let bestDistance = 16;
+    for (const datum of allPoints) {
+      const distance = Math.hypot(axes.x(datum.x) - point.px, axes.y(datum.y) - point.py);
+      if (distance <= bestDistance) {
+        best = datum;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  }
+
+  function draw(): void {
+    canvas.plot.replaceChildren();
+    elements.clear();
+    axes = drawAxes(canvas, xDomain, yDomain, spec.xLabel, spec.yLabel);
+
+    if (isHeatmap && cellColorRange) {
+      const span = cellColorRange.high - cellColorRange.low || 1;
+      for (const cell of cellColorRange.cells) {
+        const left = axes.x(Math.max(Math.min(cell.x0, cell.x1), xDomain[0]));
+        const right = axes.x(Math.min(Math.max(cell.x0, cell.x1), xDomain[1]));
+        const top = axes.y(Math.min(Math.max(cell.y0, cell.y1), yDomain[1]));
+        const bottom = axes.y(Math.max(Math.min(cell.y0, cell.y1), yDomain[0]));
+        if (right <= 0 || left >= canvas.innerWidth || bottom <= 0 || top >= canvas.innerHeight) {
+          continue;
+        }
+        const ratio = (cell.value - cellColorRange.low) / span;
+        const rectangle = svgElement("rect", {
+          x: left,
+          y: top,
+          width: Math.max(right - left, 1),
+          height: Math.max(bottom - top, 1),
+          fill: heatColor(ratio),
+          class: "chart-cell",
+        });
+        canvas.plot.appendChild(rectangle);
+        elements.set(cell.key, rectangle);
+      }
+    } else {
+      for (const datum of spec.background ?? []) {
+        const mark = svgElement("circle", {
+          cx: axes.x(datum.x),
+          cy: axes.y(datum.y),
+          r: 3.4,
+          class: "chart-point chart-point-muted",
+        });
+        canvas.plot.appendChild(mark);
+        elements.set(datum.key, mark);
+      }
+      if (spec.connectPrimary && spec.primary.length > 1) {
+        const ordered = [...spec.primary].sort((first, second) => first.x - second.x);
+        canvas.plot.appendChild(
+          svgElement("polyline", {
+            points: ordered
+              .map(
+                (datum) =>
+                  `${axes.x(datum.x).toFixed(2)},${axes.y(datum.y).toFixed(2)}`,
+              )
+              .join(" "),
+            class: "chart-series chart-series-pareto",
+            stroke: "#f472b6",
+          }),
+        );
+      }
+      for (const datum of spec.primary) {
+        const mark = svgElement("circle", {
+          cx: axes.x(datum.x),
+          cy: axes.y(datum.y),
+          r: datum.accent ? 5.4 : 4.2,
+          fill: datum.accent ? "#f472b6" : PALETTE[0],
+          stroke: "#0b1220",
+          "stroke-width": 1.2,
+          class: "chart-point",
+        });
+        canvas.plot.appendChild(mark);
+        elements.set(datum.key, mark);
+      }
+    }
+
+    const overlay = svgElement("rect", {
+      x: 0,
+      y: 0,
+      width: canvas.innerWidth,
+      height: canvas.innerHeight,
+      fill: "transparent",
+      class: "chart-overlay",
+    });
+    canvas.plot.appendChild(overlay);
+    overlay.addEventListener("pointermove", onPointerMove);
+    overlay.addEventListener("pointerleave", onPointerLeave);
+    overlay.addEventListener("pointerdown", onPointerDown);
+    overlay.addEventListener("wheel", onWheel, { passive: false });
+    overlay.addEventListener("dblclick", resetView);
+    applyHighlight();
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (dragging) return;
+    const point = localPointer(event);
+    if (!point) {
+      hoveredKey = null;
+      tooltip.hidden = true;
+      applyHighlight();
+      return;
+    }
+    const datum = hitTest(point);
+    hoveredKey = datum?.key ?? null;
+    applyHighlight();
+    if (datum) {
+      showTooltip(datum, event);
+    } else {
+      tooltip.hidden = true;
+    }
+  }
+
+  function onPointerLeave(): void {
+    if (dragging) return;
+    hoveredKey = null;
+    tooltip.hidden = true;
+    applyHighlight();
+  }
+
+  function onWheel(event: WheelEvent): void {
+    event.preventDefault();
+    const point = localPointer(event);
+    if (!point) return;
+    const factor = event.deltaY > 0 ? 1.3 : 0.77;
+    xDomain = zoomDomain(xDomain, point.dataX, factor);
+    yDomain = zoomDomain(yDomain, point.dataY, factor);
+    draw();
+    hoveredKey = null;
+    tooltip.hidden = true;
+    applyHighlight();
+  }
+
+  function onPointerDown(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    dragging = true;
+    dragMoved = false;
+    dragStartX = event.clientX;
+    dragStartY = event.clientY;
+    dragDomains = { x: [xDomain[0], xDomain[1]], y: [yDomain[0], yDomain[1]] };
+    tooltip.hidden = true;
+
+    const onMove = (moveEvent: PointerEvent): void => {
+      if (!dragDomains) return;
+      const deltaX = moveEvent.clientX - dragStartX;
+      const deltaY = moveEvent.clientY - dragStartY;
+      if (!dragMoved && Math.hypot(deltaX, deltaY) < 4) return;
+      dragMoved = true;
+      const rect = canvas.svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const plotHeight = rect.height * (canvas.innerHeight / canvas.height);
+      const xSpan = dragDomains.x[1] - dragDomains.x[0];
+      const ySpan = dragDomains.y[1] - dragDomains.y[0];
+      const shiftX = (deltaX / rect.width) * xSpan;
+      const shiftY = (deltaY / (plotHeight || 1)) * ySpan;
+      xDomain = [dragDomains.x[0] - shiftX, dragDomains.x[1] - shiftX];
+      yDomain = [dragDomains.y[0] + shiftY, dragDomains.y[1] + shiftY];
+      draw();
+      applyHighlight();
+    };
+    const onUp = (upEvent: PointerEvent): void => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      dragging = false;
+      if (!dragMoved) {
+        const point = localPointer(upEvent);
+        const datum = point ? hitTest(point) : null;
+        if (datum) {
+          pinnedKey = datum.key;
+          renderInspect(datum);
+        }
+      }
+      dragDomains = null;
+      applyHighlight();
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetView(): void {
+    xDomain = [initialX[0], initialX[1]];
+    yDomain = [initialY[0], initialY[1]];
+    draw();
+    hoveredKey = null;
+    tooltip.hidden = true;
+    applyHighlight();
+  }
+
+  resetButton.addEventListener("click", resetView);
+  draw();
+  addLegend(host, spec.legend);
+}
+
+// ---------------------------------------------------------------------------
+// Sweep + Pareto panels
+// ---------------------------------------------------------------------------
 function sweepTable(bundle: BundlePayload): TableRecord | null {
   return bundle.tables.find((table) => table.name === "sweep_table") ?? null;
 }
@@ -359,7 +832,56 @@ function tableRows(table: TableRecord): Row[] {
   });
 }
 
-/** Sweep scatter/heatmap of the first KPI against the first swept parameter. */
+function numericValue(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+
+function rowDetails(
+  row: Row,
+  parameters: string[],
+  kpis: string[],
+  pareto: boolean,
+): Array<[string, string]> {
+  const details: Array<[string, string]> = [
+    ["Point", row.index === undefined ? "—" : String(row.index)],
+    ["Status", String(row.status ?? "—")],
+  ];
+  for (const parameter of parameters) {
+    const value = row[parameter];
+    if (value === undefined || value === null || value === "") continue;
+    details.push([parameter, formatNumber(Number(value))]);
+  }
+  for (const kpi of kpis) {
+    const value = row[kpi];
+    if (value === undefined || value === null || value === "") continue;
+    details.push([kpi, formatNumber(Number(value))]);
+  }
+  details.push(["Pareto", pareto ? "optimal" : "dominated"]);
+  return details;
+}
+
+function sweepDefinitions(
+  bundle: BundlePayload,
+  columns: string[],
+): { parameters: string[]; kpis: string[] } {
+  const sweep = bundle.diagnostics.sweep ?? {};
+  const parameters = sweep.parameter_names?.length
+    ? [...sweep.parameter_names]
+    : columns.filter(
+        (column) => !RESERVED_COLUMNS.has(column) && !/^S_|^t_/.test(column),
+      );
+  const kpis = sweep.kpi_names?.length
+    ? [...sweep.kpi_names]
+    : columns.filter(
+        (column) => !RESERVED_COLUMNS.has(column) && !parameters.includes(column),
+      );
+  return { parameters, kpis };
+}
+
+/** Interactive sweep heatmap/scatter of the first KPI against the first parameter. */
 export function renderSweepPanel(host: HTMLElement, bundle: BundlePayload): boolean {
   host.replaceChildren();
   const table = sweepTable(bundle);
@@ -367,178 +889,176 @@ export function renderSweepPanel(host: HTMLElement, bundle: BundlePayload): bool
     return false;
   }
   const rows = tableRows(table);
-  const sweep = bundle.diagnostics.sweep ?? {};
-  const parameters = sweep.parameter_names?.length
-    ? sweep.parameter_names
-    : table.columns.filter((column) => !RESERVED_COLUMNS.has(column) && !/^S_|^t_/.test(column));
-  const kpis = sweep.kpi_names?.length
-    ? sweep.kpi_names
-    : table.columns.filter(
-        (column) => !RESERVED_COLUMNS.has(column) && !parameters.includes(column),
-      );
+  const { parameters, kpis } = sweepDefinitions(bundle, table.columns);
   if (!parameters.length || !kpis.length) {
     host.appendChild(placeholder("Sweep table has no parameter/KPI columns."));
     return true;
   }
   const parameter = parameters[0];
   const kpi = kpis[0];
-  const uniqueFirst = [...new Set(rows.map((row) => Number(row[parameter])))].sort((a, b) => a - b);
-  const second = parameters[1];
-  const uniqueSecond = second
-    ? [...new Set(rows.map((row) => Number(row[second])))].sort((a, b) => a - b)
-    : [];
-  const isGrid =
-    Boolean(second) &&
-    uniqueFirst.length * uniqueSecond.length === rows.length &&
-    uniqueFirst.length <= 12 &&
-    uniqueSecond.length <= 12;
-
+  const finiteRows = rows.filter(
+    (row) => numericValue(row[parameter]) !== null && numericValue(row[kpi]) !== null,
+  );
+  if (!finiteRows.length) {
+    host.appendChild(placeholder("Sweep table contains no finite KPI samples."));
+    return true;
+  }
   const frontier = new Set<number>(
-    (sweep.pareto_frontier ?? [])
+    (bundle.diagnostics.sweep?.pareto_frontier ?? [])
       .map((row) => Number((row as Row).index))
       .filter((value) => Number.isFinite(value)),
   );
 
+  const uniqueFirst = [
+    ...new Set(finiteRows.map((row) => numericValue(row[parameter]) as number)),
+  ].sort((first, second) => first - second);
+  const second = parameters[1];
+  const uniqueSecond = second
+    ? [...new Set(finiteRows.map((row) => numericValue(row[second]) as number))].sort(
+        (first, secondValue) => first - secondValue,
+      )
+    : [];
+  const isGrid =
+    Boolean(second) &&
+    uniqueFirst.length * uniqueSecond.length === finiteRows.length &&
+    uniqueFirst.length <= 12 &&
+    uniqueSecond.length <= 12;
+
   if (isGrid && second) {
-    const frame = createPlot(host, {
-      xDomain: [uniqueFirst[0], uniqueFirst[uniqueFirst.length - 1]],
-      yDomain: [uniqueSecond[0], uniqueSecond[uniqueSecond.length - 1]],
-      xLabel: parameter,
-      yLabel: second,
-      height: 300,
-      title: `Sweep heatmap · ${kpi}`,
-    });
-    const lookup = new Map<string, number>();
-    for (const row of rows) {
-      lookup.set(`${Number(row[parameter])}|${Number(row[second])}`, Number(row[kpi]));
-    }
-    const values = rows.map((row) => Number(row[kpi])).filter(Number.isFinite);
+    const values = finiteRows.map((row) => numericValue(row[kpi]) as number);
     const low = Math.min(...values);
     const high = Math.max(...values);
-    const cellWidth = frame.innerWidth / Math.max(uniqueFirst.length - 1, 1);
-    const cellHeight = frame.innerHeight / Math.max(uniqueSecond.length - 1, 1);
-    uniqueSecond.forEach((yValue) => {
-      uniqueFirst.forEach((xValue) => {
-        const value = lookup.get(`${xValue}|${yValue}`);
-        if (value === undefined) return;
-        const ratio = (value - low) / (high - low || 1);
-        const red = Math.round(68 + ratio * (253 - 68));
-        const green = Math.round(1 + ratio * (231 - 1));
-        const blue = Math.round(84 + ratio * (37 - 84));
-        frame.plot.appendChild(
-          svgElement("rect", {
-            x: frame.x(xValue) - cellWidth / 2,
-            y: frame.y(yValue) - cellHeight / 2,
-            width: cellWidth,
-            height: cellHeight,
-            fill: `rgb(${red} ${green} ${blue})`,
-            class: "chart-cell",
-          }),
-        );
-      });
+    const xSpan = uniqueFirst[uniqueFirst.length - 1] - uniqueFirst[0];
+    const ySpan = uniqueSecond[uniqueSecond.length - 1] - uniqueSecond[0];
+    const halfX = (xSpan / Math.max(uniqueFirst.length - 1, 1)) / 2 || Math.abs(xSpan) / 2 || 0.5;
+    const halfY = (ySpan / Math.max(uniqueSecond.length - 1, 1)) / 2 || Math.abs(ySpan) / 2 || 0.5;
+    const cells: HeatCell[] = finiteRows.map((row) => {
+      const index = Number(row.index);
+      const xValue = numericValue(row[parameter]) as number;
+      const yValue = numericValue(row[second]) as number;
+      return {
+        key: `point-${row.index ?? index}`,
+        x: xValue,
+        y: yValue,
+        title: `Point ${row.index ?? index}`,
+        details: rowDetails(row, parameters, kpis, frontier.has(index)),
+        accent: frontier.has(index),
+        x0: xValue - halfX,
+        x1: xValue + halfX,
+        y0: yValue - halfY,
+        y1: yValue + halfY,
+        value: numericValue(row[kpi]) as number,
+      };
     });
-    addLegend(host, [`${kpi}: ${formatNumber(low)} → ${formatNumber(high)}`]);
+    renderInteractiveChart({
+      host,
+      title: `Sweep heatmap · ${kpi}`,
+      xLabel: parameter,
+      yLabel: second,
+      height: 320,
+      primary: cells,
+      heatmap: { cells, low, high },
+      legend: [`${kpi}: ${formatNumber(low)} → ${formatNumber(high)}`, `${cells.length} samples`],
+    });
     return true;
   }
 
-  const frame = createPlot(host, {
-    xDomain: withDomain(rows.map((row) => Number(row[parameter]))),
-    yDomain: withDomain(rows.map((row) => Number(row[kpi]))),
+  const datums: ChartDatum[] = finiteRows.map((row) => {
+    const index = Number(row.index);
+    return {
+      key: `point-${row.index ?? index}`,
+      x: numericValue(row[parameter]) as number,
+      y: numericValue(row[kpi]) as number,
+      title: `Point ${row.index ?? index}`,
+      details: rowDetails(row, parameters, kpis, frontier.has(index)),
+      accent: frontier.has(index),
+    };
+  });
+  renderInteractiveChart({
+    host,
+    title: `Sweep · ${kpi} vs ${parameter}`,
     xLabel: parameter,
     yLabel: kpi,
-    height: 300,
-    title: `Sweep · ${kpi} vs ${parameter}`,
+    height: 320,
+    primary: datums,
+    connectPrimary:
+      datums.length > 1 && new Set(datums.map((datum) => datum.x)).size === datums.length,
+    legend: [`samples (${datums.length})`, "Pareto-optimal"],
   });
-  for (const row of rows) {
-    const index = Number(row.index);
-    const isFrontier = frontier.has(index);
-    frame.plot.appendChild(
-      svgElement("circle", {
-        cx: frame.x(Number(row[parameter])),
-        cy: frame.y(Number(row[kpi])),
-        r: isFrontier ? 5.4 : 4,
-        fill: isFrontier ? "#f472b6" : PALETTE[0],
-        stroke: "#0b1220",
-        "stroke-width": 1.2,
-        class: "chart-point",
-      }),
-    );
-  }
-  addLegend(host, [`samples (${rows.length})`, "Pareto-optimal"]);
   return true;
 }
 
-/** Pareto frontier scatter for the configured objectives. */
+/** Interactive Pareto frontier scatter for the configured objectives. */
 export function renderParetoPanel(host: HTMLElement, bundle: BundlePayload): boolean {
   host.replaceChildren();
   const objectives = (bundle.diagnostics.sweep?.pareto_objectives ?? []).map((item) =>
     String(item).split(":").pop() ?? String(item),
   );
-  const frontierTable = bundle.tables.find((table) => table.name === "pareto_frontier");
-  const frontierRows = frontierTable ? tableRows(frontierTable) : [];
   if (objectives.length < 2) {
     return false;
   }
+  const xKey = objectives[0];
+  const yKey = objectives[1];
+  const frontierTable = bundle.tables.find((table) => table.name === "pareto_frontier");
+  const frontierRows = frontierTable ? tableRows(frontierTable) : [];
   const sweep = sweepTable(bundle);
   const allRows = sweep ? tableRows(sweep) : [];
   if (!frontierRows.length && !allRows.length) {
     return false;
   }
-  const xKey = objectives[0];
-  const yKey = objectives[1];
-  const frame = createPlot(host, {
-    xDomain: withDomain([...frontierRows, ...allRows].map((row) => Number(row[xKey]))),
-    yDomain: withDomain([...frontierRows, ...allRows].map((row) => Number(row[yKey]))),
+  const { parameters } = sweep ? sweepDefinitions(bundle, sweep.columns) : { parameters: [] };
+  const frontierIndices = new Set<number>(
+    frontierRows.map((row) => Number(row.index)).filter((value) => Number.isFinite(value)),
+  );
+
+  const finiteRows = (rows: Row[]): Row[] =>
+    rows.filter(
+      (row) => numericValue(row[xKey]) !== null && numericValue(row[yKey]) !== null,
+    );
+  const background: ChartDatum[] = finiteRows(allRows).map((row, index) => {
+    const pointIndex = Number(row.index);
+    return {
+      key: `point-${row.index ?? index}`,
+      x: numericValue(row[xKey]) as number,
+      y: numericValue(row[yKey]) as number,
+      title: `Design point ${row.index ?? index + 1}`,
+      details: rowDetails(
+        row,
+        parameters,
+        [xKey, yKey],
+        frontierIndices.has(pointIndex),
+      ),
+    };
+  });
+  const primary: ChartDatum[] = finiteRows(frontierRows).map((row, index) => ({
+    key: `pareto-${row.index ?? index}`,
+    x: numericValue(row[xKey]) as number,
+    y: numericValue(row[yKey]) as number,
+    title: `Pareto point ${index + 1}`,
+    details: rowDetails(row, parameters, [xKey, yKey], true),
+    accent: true,
+  }));
+  if (!background.length && !primary.length) {
+    host.appendChild(placeholder("Pareto frontier has no finite objective values."));
+    return true;
+  }
+  renderInteractiveChart({
+    host,
+    title: "Pareto frontier",
     xLabel: xKey,
     yLabel: yKey,
-    height: 280,
-    title: "Pareto frontier",
+    height: 300,
+    primary,
+    background,
+    connectPrimary: true,
+    legend: [`design points (${background.length})`, `Pareto front (${primary.length})`],
   });
-  for (const row of allRows) {
-    frame.plot.appendChild(
-      svgElement("circle", {
-        cx: frame.x(Number(row[xKey])),
-        cy: frame.y(Number(row[yKey])),
-        r: 3.2,
-        class: "chart-point chart-point-muted",
-      }),
-    );
-  }
-  const points = frontierRows
-    .map((row) => ({
-      x: Number(row[xKey]),
-      y: Number(row[yKey]),
-    }))
-    .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
-    .sort((a, b) => a.x - b.x);
-  if (points.length > 1) {
-    frame.plot.appendChild(
-      svgElement("polyline", {
-        points: points
-          .map((point) => `${frame.x(point.x).toFixed(2)},${frame.y(point.y).toFixed(2)}`)
-          .join(" "),
-        class: "chart-series chart-series-pareto",
-        stroke: "#f472b6",
-      }),
-    );
-  }
-  for (const point of points) {
-    frame.plot.appendChild(
-      svgElement("circle", {
-        cx: frame.x(point.x),
-        cy: frame.y(point.y),
-        r: 5,
-        fill: "#f472b6",
-        stroke: "#0b1220",
-        "stroke-width": 1.2,
-        class: "chart-point",
-      }),
-    );
-  }
-  addLegend(host, [`design points (${allRows.length})`, `Pareto front (${points.length})`]);
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Equations / dimensionless numbers / diagnostics / downloads
+// ---------------------------------------------------------------------------
 /** KaTeX equations emitted by the symbolic analyzer. */
 export function renderEquations(host: HTMLElement, bundle: BundlePayload): void {
   host.replaceChildren();
@@ -576,8 +1096,12 @@ export function renderDimensionless(host: HTMLElement, bundle: BundlePayload): v
   host.replaceChildren();
   const numbers = bundle.equations.dimensionless_numbers ?? {};
   const timescales = bundle.equations.timescales ?? {};
-  const entries = Object.entries(numbers);
-  const scaleEntries = Object.entries(timescales);
+  const entries = Object.entries(numbers).filter(([, value]) =>
+    Number.isFinite(Number(value)),
+  );
+  const scaleEntries = Object.entries(timescales).filter(([, value]) =>
+    Number.isFinite(Number(value)),
+  );
   if (!entries.length && !scaleEntries.length) {
     host.appendChild(placeholder("No dimensionless numbers were computed."));
     return;
@@ -602,7 +1126,7 @@ function numberTable(title: string, entries: Array<[string, number]>): HTMLEleme
     const nameCell = document.createElement("td");
     nameCell.textContent = name;
     const valueCell = document.createElement("td");
-    valueCell.textContent = formatNumber(value);
+    valueCell.textContent = formatNumber(Number(value));
     row.append(nameCell, valueCell);
     table.appendChild(row);
   }
@@ -630,7 +1154,7 @@ export function renderDiagnostics(host: HTMLElement, bundle: BundlePayload): voi
   const chips = document.createElement("div");
   chips.className = "kpi-chips";
   for (const [name, value] of Object.entries(diagnostics.kpis ?? {})) {
-    if (!Number.isFinite(Number(value))) continue;
+    if (value === null || !Number.isFinite(Number(value))) continue;
     const chip = document.createElement("span");
     chip.className = "kpi-chip";
     const label = document.createElement("span");
@@ -643,7 +1167,7 @@ export function renderDiagnostics(host: HTMLElement, bundle: BundlePayload): voi
   if (chips.childElementCount) host.appendChild(chips);
 
   const conservation = Object.entries(diagnostics.conservation_errors ?? {}).filter(
-    ([, value]) => Number.isFinite(Number(value)),
+    ([, value]) => value !== null && Number.isFinite(Number(value)),
   );
   if (conservation.length) {
     const list = document.createElement("div");
@@ -651,7 +1175,10 @@ export function renderDiagnostics(host: HTMLElement, bundle: BundlePayload): voi
     for (const [name, value] of conservation) {
       const item = document.createElement("span");
       item.className = "conservation-item";
-      item.innerHTML = `${name} <b>${Math.abs(Number(value)).toExponential(2)}</b>`;
+      item.append(document.createTextNode(`${name} `));
+      const number = document.createElement("b");
+      number.textContent = Math.abs(Number(value)).toExponential(2);
+      item.appendChild(number);
       list.appendChild(item);
     }
     host.appendChild(list);

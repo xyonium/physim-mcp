@@ -53,9 +53,9 @@ export interface DownloadRecord {
 }
 
 export interface Diagnostics {
-  kpis?: Record<string, number>;
-  metrics?: Record<string, number>;
-  conservation_errors?: Record<string, number>;
+  kpis?: Record<string, number | null>;
+  metrics?: Record<string, number | null>;
+  conservation_errors?: Record<string, number | null>;
   converged?: boolean | null;
   mode?: string;
   mesh_quality?: Record<string, number>;
