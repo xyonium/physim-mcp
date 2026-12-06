@@ -1,0 +1,490 @@
+"""Validation and persistence for ``weak_form_override`` modules.
+
+A user override is plain Python that must define::
+
+    def build_forms(ctx: FormContext) -> FormBundle:
+
+Gate A runs four checks before the source is allowed to replace the generated
+``symbolic/weak_form.py``:
+
+1. **Syntax** – ``ast.parse`` rejects malformed Python.
+2. **Imports** – dangerous modules (``subprocess``, ``shutil``, ``socket``,
+   ``ctypes``, ...) and star imports are rejected; the permitted surface is
+   ``ufl``, ``dolfinx``, ``numpy``, ``math`` and ``physim_mcp.solver.protocol``.
+3. **Signature** – a top-level, synchronous ``build_forms(ctx)`` must exist.
+4. **Dry run** – the module is executed against a minimal synthetic
+   :class:`~physim_mcp.solver.protocol.FormContext` and ``build_forms`` is
+   invoked, catching missing field keys and UFL shape/domain mismatch errors
+   before a solve is ever launched.
+
+Structural problems (syntax / missing entry point) raise :class:`ValueError`;
+content problems are reported as :class:`~physim_mcp.schemas.spec.ValidationIssue`
+values so the MCP layer can surface them at Gate A.  A source with any error
+issue is never written to disk.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from physim_mcp.schemas.spec import ProjectSpec, ValidationIssue
+from physim_mcp.solver.protocol import FormBundle, FormContext
+
+__all__ = ["validate_and_save_override"]
+
+#: Modules an override must never import (directly or as a submodule).
+DENIED_IMPORTS: frozenset[str] = frozenset(
+    {
+        "builtins",
+        "code",
+        "codeop",
+        "ctypes",
+        "gc",
+        "http",
+        "importlib",
+        "multiprocessing",
+        "os",
+        "pathlib",
+        "pickle",
+        "pty",
+        "requests",
+        "runpy",
+        "shutil",
+        "site",
+        "socket",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "urllib",
+    }
+)
+
+#: Builtins that would let an override escape the declarative UFL surface.
+DENIED_CALLS: frozenset[str] = frozenset(
+    {"__import__", "breakpoint", "compile", "eval", "exec", "input", "open"}
+)
+
+_DEFAULT_FIELD_NAMES: tuple[str, ...] = ("c_A", "theta", "T")
+
+_ENTRY_POINT = "build_forms"
+
+#: Issue codes surfaced at Gate A.
+_CODE_SIGNATURE = "override_signature"
+_CODE_IMPORT = "override_import"
+_CODE_CALL = "override_call"
+_CODE_ATTRIBUTE = "override_attribute"
+_CODE_DRY_RUN = "override_dry_run"
+_CODE_BUNDLE = "override_bundle"
+_CODE_UNVERIFIED = "override_custom_unverified"
+
+
+def _issue(
+    severity: str,
+    code: str,
+    message: str,
+    *,
+    path: str | None = None,
+    suggestion: str | None = None,
+) -> ValidationIssue:
+    return ValidationIssue(
+        severity=severity,  # type: ignore[arg-type]
+        code=code,
+        message=message,
+        path=path,
+        suggestion=suggestion,
+    )
+
+
+def _module_denied(module: str | None) -> str | None:
+    if not module:
+        return None
+    root = module.split(".", 1)[0]
+    if root in DENIED_IMPORTS:
+        return root
+    return None
+
+
+def _check_imports(tree: ast.AST) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                denied = _module_denied(alias.name)
+                if denied is not None:
+                    issues.append(
+                        _issue(
+                            "error",
+                            _CODE_IMPORT,
+                            f"importing {alias.name!r} is not allowed in a weak_form_override "
+                            f"(denied module {denied!r})",
+                            path=f"line {node.lineno}",
+                            suggestion="Use only ufl/dolfinx/numpy/math and "
+                            "physim_mcp.solver.protocol.",
+                        )
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                issues.append(
+                    _issue(
+                        "error",
+                        _CODE_IMPORT,
+                        "relative imports are not allowed in a weak_form_override",
+                        path=f"line {node.lineno}",
+                    )
+                )
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    issues.append(
+                        _issue(
+                            "error",
+                            _CODE_IMPORT,
+                            f"star import from {node.module!r} is not allowed in a "
+                            "weak_form_override",
+                            path=f"line {node.lineno}",
+                        )
+                    )
+            denied = _module_denied(node.module)
+            if denied is not None:
+                issues.append(
+                    _issue(
+                        "error",
+                        _CODE_IMPORT,
+                        f"importing from {node.module!r} is not allowed in a weak_form_override "
+                        f"(denied module {denied!r})",
+                        path=f"line {node.lineno}",
+                    )
+                )
+    return issues
+
+
+def _check_calls(tree: ast.AST) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name) and function.id in DENIED_CALLS:
+                issues.append(
+                    _issue(
+                        "error",
+                        _CODE_CALL,
+                        f"calling {function.id!r} is not allowed in a weak_form_override",
+                        path=f"line {node.lineno}",
+                    )
+                )
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_ATTRIBUTE,
+                    f"accessing private attribute {node.attr!r} is not allowed in a "
+                    "weak_form_override",
+                    path=f"line {node.lineno}",
+                )
+            )
+    return issues
+
+
+def _find_entry_point(tree: ast.Module) -> ast.FunctionDef:
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == _ENTRY_POINT
+    ]
+    if not functions:
+        raise ValueError(
+            "weak_form_override must define a top-level function "
+            f"'{_ENTRY_POINT}(ctx)' returning a FormBundle"
+        )
+    if len(functions) > 1:
+        raise ValueError(f"weak_form_override defines '{_ENTRY_POINT}' more than once")
+    function = functions[0]
+    if isinstance(function, ast.AsyncFunctionDef):
+        raise ValueError(f"'{_ENTRY_POINT}' must be a synchronous function, not async def")
+    arguments = function.args
+    if (
+        len(arguments.args) != 1
+        or arguments.vararg is not None
+        or arguments.kwarg is not None
+        or arguments.kwonlyargs
+        or arguments.posonlyargs
+    ):
+        raise ValueError(
+            f"'{_ENTRY_POINT}' must accept exactly one positional argument 'ctx', e.g. "
+            f"def {_ENTRY_POINT}(ctx): ..."
+        )
+    return function
+
+
+class _LazyConstants(dict[str, Any]):
+    """Permissive parameter map used only for spec-less dry runs."""
+
+    def __init__(self, mesh: Any) -> None:
+        super().__init__()
+        self._mesh = mesh
+
+    def __missing__(self, key: str) -> Any:
+        import numpy as np
+        from dolfinx import fem
+
+        value = fem.Constant(self._mesh, np.float64(1.0))
+        self[key] = value
+        return value
+
+
+class _LazyMeasures(dict[str, Any]):
+    """Permissive interface-measure map used only for spec-less dry runs."""
+
+    def __init__(self, mesh: Any, kind: str) -> None:
+        super().__init__()
+        self._mesh = mesh
+        self._kind = kind
+
+    def __missing__(self, key: str) -> Any:
+        import ufl
+
+        measure = ufl.Measure(self._kind, domain=self._mesh)
+        self[key] = measure
+        return measure
+
+
+def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
+    """Build a tiny but real FormContext for the Gate-A dry run."""
+    import numpy as np
+    import ufl
+    from dolfinx import fem, mesh as dmesh
+    from mpi4py import MPI
+
+    dimension = spec.dimension if spec is not None else 2
+    if dimension == 1:
+        mesh = dmesh.create_interval(MPI.COMM_WORLD, 2, np.asarray([0.0, 1.0]))
+    elif dimension == 2:
+        mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 1, 1)
+    else:
+        mesh = dmesh.create_unit_cube(MPI.COMM_WORLD, 1, 1, 1)
+
+    if spec is None:
+        field_names = list(_DEFAULT_FIELD_NAMES)
+        parameter_values: dict[str, float] = {}
+        coordinate_system = "cartesian"
+        surface_names = ["theta"]
+        params: Mapping[str, Any] = _LazyConstants(mesh)
+        interface_measures: Mapping[str, Any] = _LazyMeasures(mesh, "dS")
+        surface_measures: Mapping[str, Any] = _LazyMeasures(mesh, "dx")
+        cell_tag_ids = {}
+        facet_tag_ids = {}
+        submeshes: dict[str, Any] = {}
+    else:
+        field_names = [field.name for field in spec.bulk_fields]
+        surface_names = [field.name for field in spec.surface_fields]
+        if spec.thermal.enabled:
+            field_names.append("T")
+        field_names.extend(surface_names)
+        parameter_values = {parameter.name: float(parameter.value) for parameter in spec.parameters}
+        for surface_field in spec.surface_fields:
+            gamma_max = surface_field.gamma_max
+            if gamma_max is not None:
+                parameter_values.setdefault(gamma_max.name, float(gamma_max.value))
+        coordinate_system = spec.coordinate_system or "cartesian"
+        params = {
+            name: fem.Constant(mesh, np.float64(value))
+            for name, value in parameter_values.items()
+        }
+        interface_measures = {
+            interface.name: ufl.Measure("dS", domain=mesh) for interface in spec.interfaces
+        }
+        surface_measures = {
+            **{interface.name: ufl.Measure("dx", domain=mesh) for interface in spec.interfaces},
+            **{boundary.name: ufl.Measure("dx", domain=mesh) for boundary in spec.boundaries},
+        }
+        # Gate A runs before meshing, so declared physical tags may not exist
+        # yet.  Assign deterministic placeholder tags for the dry run; the real
+        # FormContext is built from MeshArtifact after Gate B.
+        cell_tag_ids: dict[str, int] = {}
+        next_cell_tag = 1
+        for subdomain in spec.subdomains:
+            tag = (
+                int(subdomain.physical_tag)
+                if subdomain.physical_tag is not None
+                else next_cell_tag
+            )
+            cell_tag_ids[subdomain.name] = tag
+            next_cell_tag = max(next_cell_tag, tag) + 1
+        facet_tag_ids: dict[str, int] = {}
+        next_facet_tag = 1
+        for item in (*spec.boundaries, *spec.interfaces):
+            tag = int(item.physical_tag) if item.physical_tag is not None else next_facet_tag
+            facet_tag_ids[item.name] = tag
+            next_facet_tag = max(next_facet_tag, tag) + 1
+        submeshes = {
+            item.name: mesh for item in (*spec.boundaries, *spec.interfaces)
+        }
+
+    spaces: dict[str, Any] = {}
+    functions: dict[str, Any] = {}
+    prev_functions: dict[str, Any] = {}
+    test_functions: dict[str, Any] = {}
+    for name in field_names:
+        space = fem.functionspace(mesh, ("Lagrange", 1))
+        spaces[name] = space
+        functions[name] = fem.Function(space)
+        prev_functions[name] = fem.Function(space)
+        test_functions[name] = ufl.TestFunction(space)
+
+    point_scalar_values = {
+        name: fem.Constant(mesh, np.float64(0.0)) for name in surface_names
+    }
+
+    return FormContext(
+        mesh=mesh,
+        submeshes=submeshes,
+        entity_maps=[],
+        cell_tags=None,
+        facet_tags=None,
+        dx_parent=ufl.Measure("dx", domain=mesh),
+        ds_parent=ufl.Measure("ds", domain=mesh),
+        dS_interfaces=interface_measures,  # type: ignore[arg-type]
+        dx_surfaces=surface_measures,  # type: ignore[arg-type]
+        spaces=spaces,
+        functions=functions,
+        prev_functions=prev_functions,
+        test_functions=test_functions,
+        params=params,  # type: ignore[arg-type]
+        dt=fem.Constant(mesh, np.float64(0.1)),
+        coordinate_system=coordinate_system,
+        area_scale=1.0,
+        is_steady=False,
+        point_scalar_values=point_scalar_values,
+        cell_tag_ids=cell_tag_ids,
+        facet_tag_ids=facet_tag_ids,
+    )
+
+
+def _dry_run(source: str, target_path: Path, spec: ProjectSpec | None) -> tuple[list[ValidationIssue], FormBundle | None]:
+    issues: list[ValidationIssue] = []
+    context = _synthetic_context(spec)
+    namespace: dict[str, Any] = {
+        "__name__": "physim_weak_form_override_dry_run",
+        "__file__": str(target_path),
+    }
+    try:
+        compiled = compile(source, str(target_path), "exec")
+        exec(compiled, namespace)  # noqa: S102 - source is AST-vetted above
+    except Exception as error:  # pragma: no cover - exercised through bad overrides
+        issues.append(
+            _issue(
+                "error",
+                _CODE_DRY_RUN,
+                f"weak_form_override failed to import: {type(error).__name__}: {error}",
+                path=str(target_path),
+            )
+        )
+        return issues, None
+
+    builder = namespace.get(_ENTRY_POINT)
+    if not callable(builder):
+        issues.append(
+            _issue(
+                "error",
+                _CODE_SIGNATURE,
+                f"weak_form_override does not define a callable '{_ENTRY_POINT}(ctx)'",
+                path=str(target_path),
+            )
+        )
+        return issues, None
+
+    try:
+        bundle = builder(context)
+    except Exception as error:
+        issues.append(
+            _issue(
+                "error",
+                _CODE_DRY_RUN,
+                f"build_forms(ctx) raised on a synthetic FormContext: "
+                f"{type(error).__name__}: {error}",
+                path=str(target_path),
+                suggestion="Check that every ctx.functions/ctx.params key exists and that "
+                "every UFL form is integrated on a matching mesh/measure.",
+            )
+        )
+        return issues, None
+
+    if not isinstance(bundle, FormBundle):
+        issues.append(
+            _issue(
+                "error",
+                _CODE_BUNDLE,
+                f"build_forms(ctx) must return a FormBundle, got {type(bundle).__name__}",
+                path=str(target_path),
+            )
+        )
+        return issues, None
+    return issues, bundle
+
+
+def _write_atomically(target_path: Path, source: str) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target_path.with_name(f".{target_path.name}.tmp")
+    try:
+        temporary.write_text(source, encoding="utf-8")
+        os.replace(temporary, target_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def validate_and_save_override(
+    source: str,
+    target_path: Path,
+    *,
+    spec: ProjectSpec | None = None,
+) -> tuple[str, list[ValidationIssue]]:
+    """Validate ``source`` and, when clean, atomically write it to ``target_path``.
+
+    Returns ``(sha256_of_source, issues)``.  ``spec`` is optional but strongly
+    recommended: it makes the synthetic dry-run context use the real field and
+    parameter names so missing keys are caught at Gate A.
+    """
+    if not isinstance(source, str):
+        raise TypeError(f"weak_form_override source must be str, got {type(source).__name__}")
+    target_path = Path(target_path)
+
+    try:
+        tree = ast.parse(source, filename=str(target_path))
+    except SyntaxError as error:
+        raise ValueError(
+            f"weak_form_override has invalid Python syntax at line {error.lineno}: {error.msg}"
+        ) from error
+
+    _find_entry_point(tree)
+
+    issues = _check_imports(tree)
+    issues.extend(_check_calls(tree))
+
+    bundle: FormBundle | None = None
+    if not any(issue.severity == "error" for issue in issues):
+        dry_run_issues, bundle = _dry_run(source, target_path, spec)
+        issues.extend(dry_run_issues)
+
+    if bundle is not None and not bundle.custom_unverified:
+        issues.append(
+            _issue(
+                "warning",
+                _CODE_UNVERIFIED,
+                "weak_form_override returned custom_unverified=False; custom forms bypass "
+                "automatic conservation checks and should be marked unverified",
+                path=str(target_path),
+            )
+        )
+
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    if any(issue.severity == "error" for issue in issues):
+        return digest, issues
+
+    _write_atomically(target_path, source)
+    return digest, issues
