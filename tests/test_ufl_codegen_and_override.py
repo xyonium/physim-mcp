@@ -1269,3 +1269,132 @@ def test_surface_diffusivity_parameters_remain_live(tmp_path: Path) -> None:
         3.0 * d_s0
     )
     np.testing.assert_allclose(assemble(), 3.0 * baseline, rtol=1.0e-12, atol=1.0e-15)
+
+
+def test_zero_valued_sources_and_fluxes_are_omitted(tmp_path: Path) -> None:
+    """A constant-zero source/flux/BC must add no term, not an unassemblable one.
+
+    Emitting ``0 * test * dx`` (or ``* ds``) produced a UFL form whose assembly
+    raised inside PETSc (``SNESComputeFunction`` error 101), which surfaced as a
+    non-converging first transient step for the genuinely closed 1D Langmuir
+    box in the Task 11 benchmark.  A zero flux is exactly the natural boundary
+    condition and a zero source adds nothing, so both must be omitted.
+    """
+    def spec(*, with_zero_terms: bool) -> ProjectSpec:
+        laws = (
+            [
+                RateLawSpec(
+                    kind="bulk_source",
+                    target_field="c_A",
+                    domain_or_interface="Slab",
+                    expr="0.0",
+                    unit="mol/(m^3*s)",
+                ),
+                RateLawSpec(
+                    kind="boundary_flux",
+                    target_field="c_A",
+                    domain_or_interface="Left",
+                    expr=0.0,
+                    unit="mol/(m^2*s)",
+                ),
+            ]
+            if with_zero_terms
+            else []
+        )
+        bcs = (
+            [BCSpec(field="c_A", boundary="Left", kind="neumann", expr=0.0)]
+            if with_zero_terms
+            else []
+        )
+        return ProjectSpec(
+            name="zero-terms" if with_zero_terms else "plain",
+            domain="sensor_rd",
+            dimension=1,
+            coordinate_system="cartesian",
+            characteristic_scales={"L_x": 1.0e-3, "area": 2.0e-6, "units": "m"},
+            parameters=[ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s")],
+            subdomains=[SubdomainSpec(name="Slab")],
+            boundaries=[
+                BoundarySpec(
+                    name="Left",
+                    predicate={"type": "plane", "axis": "x", "position": "min", "tol": 1e-12},
+                ),
+                BoundarySpec(
+                    name="Right",
+                    predicate={"type": "plane", "axis": "x", "position": "max", "tol": 1e-12},
+                ),
+            ],
+            bulk_fields=[
+                BulkFieldSpec(
+                    name="c_A", domains=["Slab"], diffusivity="D_A", initial_value=1.0
+                )
+            ],
+            rate_laws=laws,
+            bcs=bcs,
+            t_end=0.1,
+            dt=0.01,
+        )
+
+    zero_source, _ = generate_weak_form_source(spec(with_zero_terms=True))
+    plain_source, _ = generate_weak_form_source(spec(with_zero_terms=False))
+    # The generated program body is byte-identical: the zero terms are gone.
+    assert zero_source.split('"""', 2)[2] == plain_source.split('"""', 2)[2]
+    assert '_facet_measure(ctx, "Left")' not in zero_source
+
+    path = tmp_path / "weak_form_zero_terms.py"
+    path.write_text(zero_source)
+
+    length = 1.0e-3
+    area_scale = 2.0e-6
+    mesh = dmesh.create_interval(MPI.COMM_WORLD, 4, np.asarray([0.0, length]))
+    mesh.topology.create_entities(0)
+    cell_tags = dmesh.meshtags(
+        mesh,
+        1,
+        np.arange(mesh.topology.index_map(1).size_local, dtype=np.int32),
+        np.full(mesh.topology.index_map(1).size_local, 1, dtype=np.int32),
+    )
+    left = dmesh.locate_entities_boundary(mesh, 0, lambda p: np.isclose(p[0], 0.0))
+    right = dmesh.locate_entities_boundary(mesh, 0, lambda p: np.isclose(p[0], length))
+    facet_tags = dmesh.meshtags(
+        mesh,
+        0,
+        np.concatenate([left, right]),
+        np.concatenate(
+            [
+                np.full(len(left), 2, dtype=np.int32),
+                np.full(len(right), 3, dtype=np.int32),
+            ]
+        ),
+    )
+    space = fem.functionspace(mesh, ("Lagrange", 1))
+    u = fem.Function(space)
+    u.interpolate(lambda p: 1.0 - 5.0e2 * p[0])
+    u_n = fem.Function(space)
+    u_n.interpolate(lambda p: np.ones_like(p[0]))
+    context = FormContext(
+        mesh=mesh,
+        cell_tags=cell_tags,
+        facet_tags=facet_tags,
+        dx_parent=ufl.Measure("dx", domain=mesh, subdomain_data=cell_tags),
+        ds_parent=ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags),
+        spaces={"c_A": space},
+        functions={"c_A": u},
+        prev_functions={"c_A": u_n},
+        test_functions={"c_A": ufl.TestFunction(space)},
+        params={"D_A": fem.Constant(mesh, np.float64(1.0e-9))},
+        dt=fem.Constant(mesh, np.float64(0.01)),
+        coordinate_system="cartesian",
+        area_scale=area_scale,
+        cell_tag_ids={"Slab": 1},
+        facet_tag_ids={"Left": 2, "Right": 3},
+    )
+    bundle = load_weak_form_module(path)(context)
+    residual = bundle.residual_blocks[0].terms[0]
+    for term in bundle.residual_blocks[0].terms[1:]:
+        residual = residual + term
+    # Before the fix this assembly raised a PETSc error; now it is finite.
+    assembled = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(residual))
+    assembled.assemble()
+    assert np.all(np.isfinite(assembled.array))
+    assert np.linalg.norm(assembled.array) > 0.0

@@ -84,19 +84,45 @@ $n$ electrons, $F=96485.332\ \text{C/mol}$, $R=8.314462618\ \text{J/(mol·K)}$.
 $$I(t)=\frac{nFA\,c_\infty\sqrt{D}}{\sqrt{\pi t}},\qquad
 I_{\text{steady}}= nF A \frac{D c_\infty}{L}\ \ (\text{finite film of thickness }L)$$
 
-**Finite-film transient** (exact series; this is what the benchmark compares
-against — it reduces to Cottrell for $t\ll L^2/D$):
+**Finite-film transient** (exact series; this is what the Task 11 benchmark
+compares against — it reduces to Cottrell for $t\ll L^2/D$).
+
+With **no bulk reaction** ($k_{\text{rxn}}=0$):
 
 $$c(x,t)=c_\infty\left[\left(1-\frac xL\right)
 -\frac{2}{\pi}\sum_{n\ge1}\frac{1}{n}\sin\!\left(\frac{n\pi x}{L}\right)
 e^{-n^2\pi^2 Dt/L^2}\right]$$
 
 so the electrode flux at $x=0$ is
-$J(t)=\dfrac{Dc_\infty}{L}\left[1+2\sum_{n\ge1}e^{-n^2\pi^2Dt/L^2}\right]$.
-Keeping only the transient terms gives
+$J(t)=\dfrac{Dc_\infty}{L}\left[1+2\sum_{n\ge1}e^{-n^2\pi^2Dt/L^2}\right]$
+and keeping only the transient terms gives
 $I(t)\approx nFAc_\infty\sqrt{D/(\pi t)}$ (Cottrell).
 
-**PhySim-MCP mapping.**
+With a **first-order bulk sink** $-k_{\text{rxn}}c$ the same expansion holds with
+reaction-shifted eigenvalues $\lambda_n = D(n\pi/L)^2 + k_{\text{rxn}}$ (the
+version the benchmark integrates). Writing
+$\lambda = L\sqrt{k_{\text{rxn}}/D}$:
+
+$$c_{\text{ss}}(x)=c_\infty\,\frac{\sinh\!\big(\lambda(1-x/L)\big)}{\sinh\lambda},\qquad
+c(x,t)=c_{\text{ss}}(x)+\sum_{n\ge1} b_n\sin\!\left(\frac{n\pi x}{L}\right)
+e^{-\lambda_n t},$$
+
+$$b_n=2\!\int_0^1\! v(\xi)\sin(n\pi\xi)\,d\xi,\qquad
+v(\xi)=-\frac{c_\infty\sinh\!\big(\lambda(1-\xi)\big)}{\sinh\lambda},$$
+
+$$J(0,t)=\frac{Dc_\infty}{L}\left[\lambda\coth\lambda
+-\sum_{n\ge1} b_n\,n\pi\,e^{-\lambda_n t}\right].$$
+
+For $t\ll L^2/D$ this again collapses to the Cottrell flux; for
+$t\gg L^2/D$ it collapses to the steady
+$J_{\text{steady}}=\dfrac{Dc_\infty}{L}\,\lambda\coth\lambda$.
+
+**PhySim-MCP mapping.** A Dirichlet concentration and a Butler–Volmer
+`boundary_flux` are **alternative** boundary conditions on the same electrode —
+choose one regime per species and boundary, never both (a Dirichlet condition
+overrides a flux law there, so the kinetics would be silently ignored):
+
+**Option A — mass-transport-limited** (impose the electrode concentration):
 
 ```json
 {
@@ -104,14 +130,28 @@ $I(t)\approx nFAc_\infty\sqrt{D/(\pi t)}$ (Cottrell).
                    "diffusivity": "D_A", "initial_value": "0"}],
   "bcs": [{"field": "c_A", "boundary": "Electrode", "kind": "dirichlet", "expr": "0.0"},
           {"field": "c_A", "boundary": "Bulk", "kind": "dirichlet", "expr": "c_bulk"}],
-  "rate_laws": [{"kind": "boundary_flux", "target_field": "c_A",
-                 "domain_or_interface": "Electrode",
-                 "expr": "k_f * c_A - k_b * c_prod", "unit": "mol/(m^2*s)"}],
   "observables": [{"name": "I_sensor", "kind": "boundary_flux", "field": "c_A",
-                   "region": "Electrode", "unit": "mol/s",
-                   "scale": 96485.332, "kpis": ["S_inf", "t_90"]}]
+                   "region": "Electrode", "unit": "mol/s", "scale": 96485.332}]
 }
 ```
+
+**Option B — finite electrode kinetics** (no Dirichlet on `Electrode`; the
+Butler–Volmer law supplies the flux):
+
+```json
+{
+  "bulk_fields": [{"name": "c_A", "domains": ["SensingFilm"], "unit": "mol/m^3",
+                   "diffusivity": "D_A", "initial_value": "0"}],
+  "bcs": [{"field": "c_A", "boundary": "Bulk", "kind": "dirichlet", "expr": "c_bulk"}],
+  "rate_laws": [{"kind": "boundary_flux", "target_field": "c_A",
+                 "domain_or_interface": "Electrode",
+                 "expr": "k_0 * (c_R * exp(alpha_a * n * F * eta / (R * T)) - c_O * exp(-alpha_c * n * F * eta / (R * T)))",
+                 "unit": "mol/(m^2*s)"}],
+  "observables": [{"name": "I_sensor", "kind": "boundary_flux", "field": "c_A",
+                   "region": "Electrode", "unit": "mol/s", "scale": 96485.332}]
+}
+```
+
 
 The `scale` multiplies the raw flux integral; set it to $nF$ to report current
 in amperes (per unit depth/area of the model — check the model's
@@ -125,7 +165,7 @@ in amperes (per unit depth/area of the model — check the model's
 | $Pe = uL/D$ | convection / diffusion | $Pe\ll1$ well-mixed, $Pe\gg1$ boundary layer |
 | $\tau_{\text{diff}}=L^2/D$ | diffusion time | response-time lower bound; compare with $t_{90}$ |
 | $Fo = Dt/L^2$ | dimensionless time | transient regime indicator |
-| $Bi_m = h_mL/D$ | wall mass transfer / internal diffusion | $Bi_m\gg1$ surface-limited |
+| $Bi_m = h_mL/D$ | external wall mass transfer / internal diffusion | $Bi_m\gg1$ internal-diffusion-limited ($c_s\approx c_\infty$); $Bi_m\ll1$ external mass-transfer (surface-film) limited |
 
 **Optimization levers.** Film thickness $L$ (thinner → faster, smaller signal),
 electrode area $A$ (linear in $I$), porosity/tortuosity ($D$), temperature
@@ -151,9 +191,13 @@ $$\rho c_p\frac{\partial T}{\partial t}-\nabla\cdot(k\nabla T)
 $$\frac{\partial c_A}{\partial t}-\nabla\cdot(D_A(T)\nabla c_A)=0
 \qquad \text{in }\Omega_{\text{film}}$$
 
-$$\Gamma_{\max}\frac{\partial\theta}{\partial t}
+$$\frac{\partial\theta}{\partial t}
 = \underbrace{k_{\text{ads}}(T)\,c_A(1-\theta)-k_{\text{des}}(T)\,\theta}_{\text{Langmuir}}
-\;\big[-\,k_{\text{cat}}(T)\theta\big]$$
+\;-\,k_{\text{cat}}(T)\,\theta \qquad \left[\tfrac{1}{\text{s}}\right]$$
+
+$$\Gamma_{\max}\frac{\partial\theta}{\partial t}
+= \Gamma_{\max}\Big(k_{\text{ads}}(T)\,c_A(1-\theta)-k_{\text{des}}(T)\,\theta\Big)
+= J_{\text{uptake}} \qquad \left[\tfrac{\text{mol}}{\text{m}^2\cdot\text{s}}\right]$$
 
 **Arrhenius temperature dependence** (Kelvin only — PhySim-MCP rejects
 Celsius in `exp` arguments):
@@ -283,18 +327,38 @@ a **0D point variable** in 1D, both driven by the same `ProjectSpec`.
 
 **Governing equations.**
 
-Single-site Langmuir–Hinshelwood with surface reaction:
+Single-site Langmuir–Hinshelwood with surface reaction. The **dimensionless
+coverage** equation (all terms in $1/\text{s}$):
 
-$$\Gamma_{\max}\frac{\partial\theta}{\partial t}
+$$\frac{\partial\theta}{\partial t}
+- \nabla_\Gamma\cdot\big(D_s\nabla_\Gamma\theta\big)
+= S_k(\mathbf c|_\Gamma,\boldsymbol\theta,T)
 = \underbrace{k_{\text{ads}}c(1-\theta)-k_{\text{des}}\theta}_{\text{adsorption/desorption}}
 -\underbrace{k_{\text{cat}}\theta}_{\text{surface reaction}}$$
 
-Competitive adsorption of two species ($\theta_1+\theta_2\le1$):
+and the **molar surface inventory** equation it represents, with
+$\Gamma_{\max}$ on *both* sides (all terms in $\text{mol}/(\text{m}^2\cdot\text{s})$):
 
-$$\Gamma_{\max,1}\frac{\partial\theta_1}{\partial t}
+$$\Gamma_{\max}\frac{\partial\theta}{\partial t}
+- \Gamma_{\max}\nabla_\Gamma\cdot\big(D_s\nabla_\Gamma\theta\big)
+= \Gamma_{\max}S_k(\mathbf c|_\Gamma,\boldsymbol\theta,T)
+= J_{\text{uptake}}$$
+
+A `boundary_flux` rate law carries $J_{\text{uptake}}$ (molar flux), while a
+`surface_source` rate law carries $S_k$ (a rate, $1/\text{s}$); PhySim-MCP
+multiplies the latter by $\Gamma_{\max}$ internally.  Never write
+$\Gamma_{\max}\partial_t\theta = k_{\text{ads}}c(1-\theta)-k_{\text{des}}\theta$:
+the two sides differ by $\Gamma_{\max}$.
+
+Competitive adsorption of two species ($\theta_1+\theta_2\le1$), dimensionless
+form:
+
+$$\frac{\partial\theta_1}{\partial t}
 = k_{\text{ads},1}c_1(1-\theta_1-\theta_2)-k_{\text{des},1}\theta_1$$
-$$\Gamma_{\max,2}\frac{\partial\theta_2}{\partial t}
+$$\frac{\partial\theta_2}{\partial t}
 = k_{\text{ads},2}c_2(1-\theta_1-\theta_2)-k_{\text{des},2}\theta_2$$
+
+(the molar form multiplies each row by its own $\Gamma_{\max,i}$).
 
 Surface diffusion ($D_s>0$) adds
 $-\nabla_\Gamma\cdot(D_s\nabla_\Gamma\theta)$ on the codim-1 manifold. In 1D the
@@ -366,7 +430,7 @@ promoter or poison species for selectivity ratios.
 | Péclet $Pe$ | $uL/D$ | diffusion dominates, well-mixed | convection dominates, thin layer |
 | Fourier $Fo$ | $\alpha t/L^2$ (thermal) / $Dt/L^2$ (mass) | early transient | near steady state |
 | Biot $Bi_T$ | $hL/k$ | uniform $T$ ($T$ is a lumped unknown) | internal gradients matter |
-| Biot $Bi_m$ | $h_mL/D$ | surface reaction limited | internal diffusion limited |
+| Biot $Bi_m$ | $h_mL/D$ | external mass-transfer (surface-film) limited | internal-diffusion limited |
 | Thiele $\phi$ | $L\sqrt{V_{\max}/(K_MD)}$ | enzyme fully used | enzyme under-used (outer shell only) |
 | Surface capacity | $\Gamma_{\max}/(cL)$ | surface traces the bulk | surface depletes the bulk (adds a storage time) |
 | Time-scale ratio | $\tau_{\text{ads}}/\tau_{\text{diff}}$ | fast surface, diffusion sets $t_{90}$ | slow surface, kinetics set $t_{90}$ |

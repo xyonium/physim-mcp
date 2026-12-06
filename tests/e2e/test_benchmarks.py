@@ -25,8 +25,11 @@ leaves no background process behind.
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
 import json
 import math
+import re
 import time
 import unicodedata
 import urllib.request
@@ -104,15 +107,47 @@ async def _wait_for_terminal(mcp, job_id: str, *, timeout: float = JOB_TIMEOUT_S
 
 
 async def _run_to_completion(
-    mcp, project_id: str, *, solver_options: dict[str, Any] | None = None
+    mcp,
+    project_id: str,
+    *,
+    solver_options: dict[str, Any] | None = None,
+    launched_jobs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """``sim_run`` -> poll ``sim_status`` -> ``sim_results`` for one project."""
+    """``sim_run`` -> poll ``sim_status`` -> ``sim_results`` for one project.
+
+    ``launched_jobs`` receives the job id *immediately* after the launch returns
+    and before any polling, so a failure anywhere in the pipeline still lets the
+    caller cancel the detached worker in ``finally``.
+    """
     arguments: dict[str, Any] = {"project_id": project_id}
     if solver_options is not None:
         arguments["solver_options"] = solver_options
     launched = await _ok(mcp, "sim_run", arguments)
     job = launched["job"]
+    if launched_jobs is not None:
+        launched_jobs.append(job["job_id"])
     assert job["status"] in {"RUNNING", "PENDING", "COMPLETED"}, job
+    polled = await _wait_for_terminal(mcp, job["job_id"])
+    assert polled["job"]["status"] == "COMPLETED", polled["job"]
+    results = await _ok(mcp, "sim_results", {"project_id": project_id})
+    assert results["status"] == "COMPLETED", results
+    return results
+
+
+async def _run_sweep_to_completion(
+    mcp,
+    project_id: str,
+    sweep_envelope: dict[str, Any],
+    *,
+    launched_jobs: list[str] | None = None,
+) -> dict[str, Any]:
+    """``sim_sweep`` -> poll ``sim_status`` -> ``sim_results`` (job registered first)."""
+    launched = await _ok(
+        mcp, "sim_sweep", {"project_id": project_id, "sweep_envelope": sweep_envelope}
+    )
+    job = launched["job"]
+    if launched_jobs is not None:
+        launched_jobs.append(job["job_id"])
     polled = await _wait_for_terminal(mcp, job["job_id"])
     assert polled["job"]["status"] == "COMPLETED", polled["job"]
     results = await _ok(mcp, "sim_results", {"project_id": project_id})
@@ -219,16 +254,20 @@ B1_T_END = 5.0 * B1_TAU
 B1_DT = B1_T_END / 100.0
 B1_LAMBDA = B1_L * math.sqrt(B1_K / B1_D)
 
-#: 1D closed slab with a 0D point Langmuir coverage species at x = L.
+#: Genuinely closed 1D slab (zero-flux at *both* ends) with a 0D point Langmuir
+#: coverage species at x = L.  The run is long enough (5 x diffusion time) for the
+#: bulk to redistribute, so the final state is the true closed-box equilibrium:
+#: uniform c_inf = c_bulk - (Gamma_max / L) * theta_inf.
 B1B_L = 1.0e-3
 B1B_AREA = 1.0e-6
 B1B_D = 1.0e-9
-B1B_GAMMA = 1.0e-8
-B1B_K_ADS = 1.0e3
-B1B_K_DES = 1.0e3
+B1B_GAMMA = 1.0e-6
+B1B_K_ADS = 1.0e-2
+B1B_K_DES = 1.0e-2
 B1B_C = 1.0
-B1B_T_END = 0.06
-B1B_DT = 6.0e-4
+B1B_TAU_DIFF = B1B_L * B1B_L / B1B_D
+B1B_T_END = 5.0 * B1B_TAU_DIFF
+B1B_DT = B1B_T_END / 100.0
 
 
 def _b1_flux_spec() -> dict[str, Any]:
@@ -386,10 +425,21 @@ def _b1_point_spec() -> dict[str, Any]:
                 "unit": "mol/(m^2*s)",
             }
         ],
+        # A genuine no-flux closure: explicitly zero Neumann flux at x = 0 (the
+        # coupling at x = L is the only exchange with the surface species), with
+        # a uniform initial concentration and theta(0) = 0.
         "bcs": [
-            {"field": "c_A", "boundary": "Left", "kind": "dirichlet", "expr": "c_bulk"},
+            {"field": "c_A", "boundary": "Left", "kind": "neumann", "expr": 0.0},
         ],
-        "observables": [],
+        "observables": [
+            {
+                "name": "c_bar",
+                "kind": "volume_average",
+                "field": "c_A",
+                "region": "Slab",
+                "unit": "mol/m^3",
+            }
+        ],
         "t_end": B1B_T_END,
         "dt": B1B_DT,
     }
@@ -532,32 +582,67 @@ async def test_e2e_benchmark_1_cottrell_1d_analytical_and_point_surface(tmp_path
             geometry_payload=_b1_point_geometry(),
             mesh_size=B1B_L / 20.0,
         )
-        theta_results = await _run_to_completion(mcp, theta_project)
+        theta_results = await _run_to_completion(
+            mcp, theta_project, launched_jobs=job_ids
+        )
         blocks = theta_results["diagnostics"]["scalar_blocks"]
         assert blocks["theta"]["representation"] == "coverage"
         assert float(blocks["theta"]["point_coord"]) == pytest.approx(B1B_L)
+        theta_initial = float(blocks["theta"]["initial"])
         theta_final = float(blocks["theta"]["final"])
-
-        # Langmuir steady coverage theta_inf = k_ads c / (k_ads c + k_des).
-        theta_inf = B1B_K_ADS * B1B_C / (B1B_K_ADS * B1B_C + B1B_K_DES)
-        assert theta_inf == pytest.approx(0.5)
-        assert theta_final == pytest.approx(theta_inf, rel=1.0e-3)
+        assert theta_initial == pytest.approx(0.0, abs=1e-12)
         assert 0.0 < theta_final < 1.0
         assert theta_results["kpis"]["theta_bar_theta"] == pytest.approx(theta_final, rel=1e-9)
-        # The transient really rose: t90 is the analytical first-order value
-        # ln(10)/(k_ads c + k_des) within a factor of three (bulk supply limits it).
-        analytical_t90 = math.log(10.0) / (B1B_K_ADS * B1B_C + B1B_K_DES)
-        assert (
-            analytical_t90 / 3.0
-            < float(theta_results["kpis"]["scalar_theta_t90"])
-            < 3.0 * analytical_t90
+
+        # --- closed-box inventory conservation ------------------------------
+        # M(t) = A L c_bar(t) + A Gamma_max theta(t) is constant.  Check both the
+        # solver's normalised diagnostics and an *independent* initial-vs-final
+        # inventory computed from the returned observable KPIs.
+        c_bar_final = float(theta_results["kpis"]["c_bar_final"])
+        m_initial = B1B_AREA * B1B_L * B1B_C
+        m_final = (
+            B1B_AREA * B1B_L * c_bar_final
+            + B1B_AREA * B1B_GAMMA * theta_final
         )
-        # Combined bulk + surface inventory balance (closed domain).
+        assert abs(m_final - m_initial) / m_initial < 1.0e-5, (
+            f"closed-box inventory drifted: M0={m_initial!r} M={m_final!r}"
+        )
+        # The surface term is large enough that dropping it would fail the bound.
+        assert B1B_AREA * B1B_GAMMA * theta_final / m_initial > 1.0e-5
         conservation = theta_results["conservation_errors"]
         assert abs(float(conservation["total_inventory_balance"])) < 1.0e-5
         assert abs(float(conservation["bulk:c_A"])) < 1.0e-5
         assert abs(float(conservation["surface:theta"])) < 1.0e-5
+
+        # --- closed-box Langmuir equilibrium --------------------------------
+        # Uniform c_inf = c_bulk - (Gamma_max / L) theta_inf and
+        # theta_inf = k_ads c_inf / (k_ads c_inf + k_des), which is also the root
+        # of Gamma k theta^2 - (L (k c_bulk + k_des) + Gamma k) theta + L k c_bulk = 0.
+        c_inf = B1B_C - (B1B_GAMMA / B1B_L) * theta_final
+        assert c_bar_final == pytest.approx(c_inf, rel=1.0e-6)
+        theta_langmuir = B1B_K_ADS * c_bar_final / (
+            B1B_K_ADS * c_bar_final + B1B_K_DES
+        )
+        assert theta_final == pytest.approx(theta_langmuir, abs=1.0e-4)
+        quad_a = B1B_GAMMA * B1B_K_ADS
+        quad_b = B1B_L * (B1B_K_ADS * B1B_C + B1B_K_DES) + B1B_GAMMA * B1B_K_ADS
+        quad_c = B1B_L * B1B_K_ADS * B1B_C
+        discriminant = quad_b * quad_b - 4.0 * quad_a * quad_c
+        assert discriminant > 0.0
+        # Numerically stable small root (avoids catastrophic cancellation).
+        theta_root = 2.0 * quad_c / (quad_b + math.sqrt(discriminant))
+        assert theta_final == pytest.approx(theta_root, abs=1.0e-4)
+        assert 0.0 < theta_root < 1.0
+
+        # --- theta(t) rises from zero towards equilibrium -------------------
+        analytical_t90 = math.log(10.0) / (B1B_K_ADS * B1B_C + B1B_K_DES)
+        assert (
+            analytical_t90 / 2.0
+            < float(theta_results["kpis"]["scalar_theta_t90"])
+            < 3.0 * analytical_t90
+        )
         assert theta_results["bounds_violations"]["theta"]["violated"] is False
+        assert theta_results["bounds_violations"]["c_A"]["violated"] is False
     finally:
         for job_id in job_ids:
             try:
@@ -756,17 +841,14 @@ async def test_e2e_benchmark_2_multiregion_thermal_and_internal_langmuir_surface
         # ``solver_options.refinement_check`` is the server's pass-through of
         # the optional two-level mesh-independence solve (the refined mesh is
         # built in memory; the report lands in diagnostics.refinement_check).
-        launched = await _ok(
+        results = await _run_to_completion(
             mcp,
-            "sim_run",
-            {"project_id": project_id, "solver_options": {"refinement_check": True}},
+            project_id,
+            solver_options={"refinement_check": True},
+            launched_jobs=job_ids,
         )
-        job_ids.append(launched["job"]["job_id"])
-        polled = await _wait_for_terminal(mcp, launched["job"]["job_id"])
-        assert polled["job"]["status"] == "COMPLETED", polled["job"]
-
-        results = await _ok(mcp, "sim_results", {"project_id": project_id})
-        assert results["status"] == "COMPLETED" and results["converged"] is True
+        assert results["converged"] is True
+        assert results["stage"] == "SOLVED"
         diagnostics = results["diagnostics"]
         refinement = diagnostics["refinement_check"]
         assert refinement["performed"] is True, refinement
@@ -785,6 +867,20 @@ async def test_e2e_benchmark_2_multiregion_thermal_and_internal_langmuir_surface
         assert results["bounds_violations"]["c_A"]["violated"] is False
         assert results["bounds_violations"]["theta"]["violated"] is False
         assert results["bounds_violations"]["T"]["violated"] is False
+
+        # --- a fresh MCP session must resolve the same job and run ----------
+        # The facade is a stateless view over disk state: a new server instance
+        # (same workspace root) can resume the project without the session that
+        # launched the worker.
+        resumed = create_mcp_server(workspace_root=tmp_path)
+        resumed_project = await _ok(resumed, "project_get", {"project_id": project_id})
+        assert resumed_project["stage"] == "SOLVED"
+        assert resumed_project["project"]["last_run_id"] == results["run_id"]
+        resumed_status = await _ok(resumed, "sim_status", {"job_id": job_ids[-1]})
+        assert resumed_status["job"]["status"] == "COMPLETED"
+        resumed_results = await _ok(resumed, "sim_results", {"project_id": project_id})
+        assert resumed_results["run_id"] == results["run_id"]
+        assert resumed_results["status"] == "COMPLETED"
 
         # --- live viewer + static snapshots ---------------------------------
         published = await _ok(mcp, "viz_publish", {"project_id": project_id})
@@ -1050,49 +1146,36 @@ async def test_e2e_benchmark_3_3d_solidcraft_step_roundtrip_sweep_and_html_expor
         assert not step_runs_dir.exists()  # refused before anything detached ran
 
         # A 2-point material sweep is eligible and completes.
-        material = await _ok(
+        step_results = await _run_sweep_to_completion(
             mcp,
-            "sim_sweep",
+            step_project,
             {
-                "project_id": step_project,
-                "sweep_envelope": {
-                    "mode": "grid_1d",
-                    "parameters": {"D_A": [1e-9, 2e-9]},
-                    "max_points": 4,
-                    "kpis": ["c_film"],
-                },
+                "mode": "grid_1d",
+                "parameters": {"D_A": [1e-9, 2e-9]},
+                "max_points": 4,
+                "kpis": ["c_film"],
             },
+            launched_jobs=job_ids,
         )
-        job_ids.append(material["job"]["job_id"])
-        step_polled = await _wait_for_terminal(mcp, material["job"]["job_id"])
-        assert step_polled["job"]["status"] == "COMPLETED", step_polled["job"]
-        step_results = await _ok(mcp, "sim_results", {"project_id": step_project})
-        assert step_results["status"] == "COMPLETED"
         table = step_results["sweep"]["table"]
         assert len(table) == 2, table
         assert all(row["status"] == "COMPLETED" for row in table), table
         assert {round(float(row["values"]["D_A"]), 12) for row in table} == {1e-9, 2e-9}
 
         # --- 2-point geometric sweep on the parametric .sc project ----------
-        geometric = await _ok(
+        sc_results = await _run_sweep_to_completion(
             mcp,
-            "sim_sweep",
+            sc_project,
             {
-                "project_id": sc_project,
-                "sweep_envelope": {
-                    "mode": "grid_1d",
-                    "parameters": {"film_h": [1.0, 2.0]},
-                    "geometry_parametric": True,
-                    "max_points": 4,
-                    "kpis": ["c_film"],
-                },
+                "mode": "grid_1d",
+                "parameters": {"film_h": [1.0, 2.0]},
+                "geometry_parametric": True,
+                "max_points": 4,
+                "kpis": ["c_film"],
             },
+            launched_jobs=job_ids,
         )
-        job_ids.append(geometric["job"]["job_id"])
-        sc_polled = await _wait_for_terminal(mcp, geometric["job"]["job_id"])
-        assert sc_polled["job"]["status"] == "COMPLETED", sc_polled["job"]
-        sc_results = await _ok(mcp, "sim_results", {"project_id": sc_project})
-        assert sc_results["status"] == "COMPLETED"
+        sweep_run_id = sc_results["run_id"]
         sc_table = sc_results["sweep"]["table"]
         assert len(sc_table) == 2, sc_table
         assert all(row["status"] == "COMPLETED" for row in sc_table), sc_table
@@ -1104,22 +1187,90 @@ async def test_e2e_benchmark_3_3d_solidcraft_step_roundtrip_sweep_and_html_expor
         assert all(path.is_file() for path in steps), steps
         assert steps[0].read_bytes() != steps[1].read_bytes()
 
-        # --- viewer + standalone HTML export --------------------------------
-        published = await _ok(mcp, "viz_publish", {"project_id": sc_project})
+        # --- a brand-new MCP session resumes the sweep and publishes it -----
+        # The facade is a stateless view over disk state: a fresh server
+        # instance (same workspace root) must resolve the project, the detached
+        # job record and the completed run without the launching session.
+        resumed = create_mcp_server(workspace_root=tmp_path)
+        resumed_project = await _ok(resumed, "project_get", {"project_id": sc_project})
+        assert resumed_project["stage"] == "SOLVED"
+        assert resumed_project["project"]["last_run_id"] == sweep_run_id
+        resumed_status = await _ok(resumed, "sim_status", {"job_id": job_ids[-1]})
+        assert resumed_status["job"]["status"] == "COMPLETED"
+        resumed_results = await _ok(resumed, "sim_results", {"project_id": sc_project})
+        assert resumed_results["run_id"] == sweep_run_id
+        assert resumed_results["status"] == "COMPLETED"
+
+        # --- viewer + standalone HTML export (from the resumed session) -----
+        published = await _ok(resumed, "viz_publish", {"project_id": sc_project})
         assert str(published["url"]).startswith("http://127.0.0.1:")
+        assert published["run_id"] == sweep_run_id
         served = _viewer_json(str(published["url"]), f"/api/projects/{sc_project}/bundle")
+        assert served["run_id"] == sweep_run_id
         assert served["bundle"]["project_id"] == sc_project
         assert served["bundle"]["tables"], served["bundle"]
 
-        exported = await _ok(mcp, "viz_export_html", {"project_id": sc_project})
+        exported = await _ok(resumed, "viz_export_html", {"project_id": sc_project})
         report = Path(exported["export"]["html_path"])
         assert report == sc_dir / "viz" / "report.html"
         assert report.is_file()
         size = report.stat().st_size
         assert 0 < size < 20 * 1024 * 1024, size
+        assert exported["export"]["size_bytes"] == size
         document = report.read_text(encoding="utf-8", errors="replace")
         assert "PHYSIM_EMBEDDED_BUNDLE" in document
-        assert exported["export"]["size_bytes"] == size
+
+        # The report embeds a gzip+base64 JSON document (the browser inflates it
+        # into ``window.PHYSIM_EMBEDDED_BUNDLE``): extract, decompress and verify
+        # the identity, meshes, fields, sweep table and binary buffers.
+        payload_match = re.search(
+            r'<script id="physim-bundle-payload" type="application/gzip-base64">(.*?)</script>',
+            document,
+            re.DOTALL,
+        )
+        assert payload_match is not None, "report.html has no embedded bundle payload"
+        embedded = json.loads(
+            gzip.decompress(
+                base64.b64decode(payload_match.group(1).strip())
+            ).decode("utf-8")
+        )
+        assert embedded["project_id"] == sc_project
+        assert embedded["run_id"] == sweep_run_id
+        embedded_bundle = embedded["bundle"]
+        assert embedded_bundle["project_id"] == sc_project
+        assert embedded_bundle["run_id"] == sweep_run_id
+        assert "whole_domain" in embedded_bundle["meshes"]
+        assert len(embedded_bundle["fields"]) >= 1
+        embedded_table = next(
+            table
+            for table in embedded_bundle["tables"]
+            if table["name"] == "sweep_table"
+        )
+        assert len(embedded_table["rows"]) == 2, embedded_table
+        assert "film_h" in embedded_table["columns"], embedded_table["columns"]
+
+        resources = embedded["resources"]
+        assert resources, embedded.get("meta")
+        for mesh_id, mesh in embedded_bundle["meshes"].items():
+            for key in ("vertices", "indices"):
+                reference = mesh.get(key)
+                if not reference:
+                    continue
+                entry = resources.get(reference)
+                assert entry is not None, (mesh_id, key, reference)
+                decoded = base64.b64decode(entry["base64"])
+                assert decoded, (mesh_id, key)
+                assert entry["encoding"] in {"f4", "u4"}
+            if mesh.get("cell_tags"):
+                assert resources[mesh["cell_tags"]]["base64"]
+        for field in embedded_bundle["fields"]:
+            reference = field.get("data")
+            assert reference, field
+            entry = resources.get(reference)
+            assert entry is not None, reference
+            decoded = base64.b64decode(entry["base64"])
+            assert decoded, reference
+            assert embedded["field_frames"][f"{field['mesh_id']}:{field['name']}"]
     finally:
         for job_id in job_ids:
             try:

@@ -501,6 +501,8 @@ class _WeakFormGenerator:
         for law_index, rate_law in enumerate(self.spec.rate_laws):
             if rate_law.kind != "bulk_source" or rate_law.target_field != name:
                 continue
+            if self._zero_law(rate_law):
+                continue
             expression = self._emit(
                 rate_law.expr,
                 _EmitContext(path=f"rate_laws[{law_index}].expr"),
@@ -544,6 +546,8 @@ class _WeakFormGenerator:
         for law_index, rate_law in enumerate(self.spec.rate_laws):
             if rate_law.target_field not in _TEMPERATURE_ALIASES:
                 continue
+            if self._zero_law(rate_law):
+                continue
             expression = self._emit(
                 rate_law.expr,
                 _EmitContext(
@@ -582,6 +586,18 @@ class _WeakFormGenerator:
         self._bc_terms(target, "T", u, test)
         return target
 
+    @staticmethod
+    def _zero_law(rate_law: RateLawSpec) -> bool:
+        """True when a source/flux law is an identically-zero constant.
+
+        Emitting an integrand that is identically zero produces a UFL form whose
+        assembly fails inside PETSc (``SNESComputeFunction`` error 101) instead of
+        contributing nothing.  A constant-zero flux/source is exactly the natural
+        (no-flux / no-source) condition, so the term is omitted - the same
+        treatment ``thermal.q_ext == 0`` already receives.
+        """
+        return _source_zero(rate_law.expr)
+
     def _scaled_source(self, rate_law: RateLawSpec, expression: str) -> str:
         stoichiometry = float(rate_law.stoichiometry)
         if stoichiometry == 1.0:
@@ -602,6 +618,8 @@ class _WeakFormGenerator:
         """Bulk-to-boundary/interface fluxes declared as ``boundary_flux`` laws."""
         for law_index, rate_law in enumerate(self.spec.rate_laws):
             if rate_law.kind != "boundary_flux" or rate_law.target_field != field_name:
+                continue
+            if self._zero_law(rate_law):
                 continue
             region = rate_law.domain_or_interface
             interface = self.interface_by_name.get(region)
@@ -669,6 +687,10 @@ class _WeakFormGenerator:
                 )
                 integrand = f"({coefficient}) * ({restricted} - ({ambient})) * {restricted_test}"
             else:  # neumann / nonlinear_flux
+                if _source_zero(bc.expr):
+                    # Constant-zero flux: the natural (no-flux) boundary.  An
+                    # identically-zero facet integral cannot be assembled.
+                    continue
                 integrand = f"({value}) * {restricted_test}"
             self._append(target, self._integral(integrand, measure))
 
@@ -725,6 +747,8 @@ class _WeakFormGenerator:
                 or rate_law.target_field != name
                 or rate_law.domain_or_interface != field.interface
             ):
+                continue
+            if self._zero_law(rate_law):
                 continue
             expression = self._emit(
                 rate_law.expr,
@@ -827,6 +851,8 @@ class _WeakFormGenerator:
             plus_terms: list[str] = []
             minus_terms: list[str] = []
             for law_index, rate_law, side in self._coupled_flux_laws(field):
+                if self._zero_law(rate_law):
+                    continue
                 expression = self._emit(
                     rate_law.expr,
                     _EmitContext(
@@ -1003,6 +1029,8 @@ class _WeakFormGenerator:
             reaction_terms: list[str] = []
             for law_index, rate_law in enumerate(self.spec.rate_laws):
                 if rate_law.kind == "bulk_source" and rate_law.target_field == name:
+                    if self._zero_law(rate_law):
+                        continue
                     expression = self._emit(
                         rate_law.expr,
                         _EmitContext(path=f"rate_laws[{law_index}].expr"),
@@ -1023,6 +1051,8 @@ class _WeakFormGenerator:
 
             for law_index, rate_law in enumerate(self.spec.rate_laws):
                 if rate_law.kind != "boundary_flux" or rate_law.target_field != name:
+                    continue
+                if self._zero_law(rate_law):
                     continue
                 interface = self.interface_by_name.get(rate_law.domain_or_interface)
                 side = rate_law.side
@@ -1074,6 +1104,8 @@ class _WeakFormGenerator:
                     and rate_law.target_field == name
                     and rate_law.domain_or_interface == field.interface
                 ):
+                    if self._zero_law(rate_law):
+                        continue
                     default_side = (
                         self._default_interface_side(interface) if interface is not None else None
                     )
