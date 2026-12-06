@@ -182,6 +182,11 @@ class GeometryArtifact(_Artifact):
     model_step: Path | None = None
     native_spec_path: Path | None = None
     native_spec: dict[str, Any] | None = None
+    #: SHA-256 of every on-disk file that defines this geometry, keyed by a
+    #: stable name (``model_sc``/``model_step``/``native_spec``/``semantic``).
+    #: ``geometry_hash`` covers these digests, so editing a CAD file on disk
+    #: invalidates the recorded geometry (and therefore Gate B).
+    file_sha256: dict[str, str] = Field(default_factory=dict)
     source_meta: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     notes: str = ""
@@ -306,6 +311,13 @@ class SimulationResult(_Artifact):
     manifest_path: Path | None = None
     error: str | None = None
     warnings: list[str] = Field(default_factory=list)
+    #: The *approved baseline* upstream identity of the run.  A sweep reports the
+    #: Gate-A/B baseline here (not the mutated first grid point), so the
+    #: visualization hash gate can compare it with ``project.json``.
+    spec_hash: str = ""
+    weak_form_hash: str = ""
+    geometry_hash: str = ""
+    mesh_hash: str = ""
     finished_at: datetime = Field(default_factory=utcnow)
 
 

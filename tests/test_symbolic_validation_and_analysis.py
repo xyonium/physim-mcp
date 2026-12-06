@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import math
 
+import pytest
+
 from physim_mcp.schemas.artifacts import SymbolicArtifact
 from physim_mcp.schemas.expr import hash_canonical, parse_expr
 from physim_mcp.schemas.spec import (
@@ -961,3 +963,120 @@ def test_velocity_selection_requires_compatible_units():
     spec.parameters.append(ParameterDecl(name="u", value=0.01, unit="cm/s", role="operating"))
     artifact = analyze_symbolic(spec)
     assert math.isclose(artifact.dimensionless_numbers["Pe"], 1.0, rel_tol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Fix round: structural completeness, unknown observables, SI operating point
+# ---------------------------------------------------------------------------
+
+
+def test_validate_spec_rejects_an_empty_or_incomplete_project():
+    """``spec_validate`` must fail closed on a draft that cannot be solved."""
+    ok, issues, si_params = validate_spec(ProjectSpec())
+    assert ok is False
+    codes = _codes(issues)
+    assert "missing_subdomains" in codes
+    assert "missing_fields" in codes
+    assert "missing_characteristic_length" in codes
+    # The SI view is still produced (never raises) so callers can inspect it.
+    assert si_params["T_operating"] == pytest.approx(298.15)
+
+    # A spec with a subdomain and a field but no length scale is still invalid.
+    partial = ProjectSpec(
+        subdomains=[SubdomainSpec(name="film")],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A", domains=["film"], diffusivity=1e-9, initial_value=1.0
+            )
+        ],
+    )
+    ok, issues, _ = validate_spec(partial)
+    assert not ok
+    assert "missing_characteristic_length" in _codes(issues)
+    assert "missing_subdomains" not in _codes(issues)
+    assert "missing_fields" not in _codes(issues)
+
+    # ... and a surface-only model is a solvable field set.
+    surface_only = _sample_sensor_spec()
+    surface_only.bulk_fields = []
+    surface_only.thermal = ThermalSpec(enabled=False)
+    ok, issues, _ = validate_spec(surface_only)
+    assert "missing_fields" not in _codes(issues)
+
+
+def test_unknown_observable_references_are_errors_not_warnings():
+    spec = _sample_sensor_spec()
+    spec.observables[0].field = "c_missing"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    issue = next(item for item in issues if item.code == "unknown_field")
+    assert issue.severity == "error"
+
+    spec = _sample_sensor_spec()
+    spec.observables[1].region = "nowhere"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    issue = next(item for item in issues if item.code == "unknown_region")
+    assert issue.severity == "error"
+
+
+def _temperature_spec(**overrides) -> ProjectSpec:
+    """Minimal 1D slab with no temperature parameter, so the operating point wins."""
+    return ProjectSpec(
+        name="temperature-precedence",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(L_x=1.0e-3, area=1.0e-6),
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A", domains=["Slab"], diffusivity="D_A", initial_value=1.0
+            )
+        ],
+        parameters=[ParameterDecl(name="D_A", value=1e-9, unit="m^2/s")],
+        operating_point=OperatingPointSpec(**overrides),
+        t_end=1.0,
+    )
+
+
+def test_operating_point_temperature_is_converted_to_kelvin():
+    # 350 K declared directly on the operating point.
+    ok, issues, si = validate_spec(_temperature_spec(temperature=350.0))
+    assert ok, issues
+    assert si["T_operating"] == pytest.approx(350.0)
+
+    # A declared T_operating parameter wins over the operating point ...
+    declared = _temperature_spec(temperature=350.0)
+    declared.parameters.append(
+        ParameterDecl(name="T_operating", value=320.0, unit="K", role="operating")
+    )
+    ok, issues, si = validate_spec(declared)
+    assert ok, issues
+    assert si["T_operating"] == pytest.approx(320.0)
+
+    # ... as does the historical T0 alias.
+    alias = _temperature_spec(temperature=350.0)
+    alias.parameters.append(ParameterDecl(name="T0", value=310.0, unit="K"))
+    ok, issues, si = validate_spec(alias)
+    assert ok, issues
+    assert si["T_operating"] == pytest.approx(310.0)
+
+    # An offset operating-point unit is converted to absolute kelvin.
+    ok, _issues, si = validate_spec(
+        _temperature_spec(temperature=25.0, units={"temperature": "degC"})
+    )
+    assert si["T_operating"] == pytest.approx(298.15, rel=1e-12)
+
+
+def test_parameter_value_to_si_converts_declared_units():
+    from physim_mcp.symbolic.pint_checker import parameter_value_to_si
+
+    spec = _sample_sensor_spec(conc_unit="umol/L", conc_val=1000.0)
+    assert parameter_value_to_si(spec, "c_bulk", 1000.0) == pytest.approx(1.0, rel=1e-12)
+    # gamma_max declared only on the surface field is known too.
+    assert parameter_value_to_si(spec, "gamma_max", 1.0e6) == pytest.approx(
+        1.0e6, rel=1e-12
+    )
+    # Unknown names pass through unchanged (geometry sweep values).
+    assert parameter_value_to_si(spec, "film_h", 2.5) == pytest.approx(2.5)

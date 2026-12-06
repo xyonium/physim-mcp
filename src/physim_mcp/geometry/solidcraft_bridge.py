@@ -128,13 +128,29 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def canonical_commands(commands: Sequence[Mapping[str, Any] | str] | None) -> str:
+    """Stable digest of the build command sequence (order-sensitive)."""
+    payload = [
+        {"command": str(step.get("command")), "params": dict(step.get("params") or {})}
+        for step in _normalise_commands(commands or [])
+    ]
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def compute_geometry_hash(
     mode: str,
     body_names: Iterable[str],
     parameters: Mapping[str, Any] | None = None,
     file_hashes: Mapping[str, str] | None = None,
+    commands: Sequence[Mapping[str, Any] | str] | None = None,
 ) -> str:
-    """Deterministic geometry hash over mode, bodies, parameters and files."""
+    """Deterministic geometry hash over mode, bodies, parameters, files, commands.
+
+    The command list is part of the hash so two differently-built shapes with
+    identical measured volume/bounding box still hash differently, and
+    ``file_hashes`` carries the SHA-256 of the actual ``model.sc``/``model.step``
+    bytes so any on-disk edit changes the geometry identity.
+    """
     payload = {
         "mode": str(mode),
         "body_names": sorted(str(name) for name in body_names),
@@ -146,6 +162,7 @@ def compute_geometry_hash(
             str(key): str(value)
             for key, value in sorted((file_hashes or {}).items())
         },
+        "commands": canonical_commands(commands) if commands is not None else "",
     }
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -489,12 +506,23 @@ class SolidCraftSession:
         bodies = _bodies_si(raw_bodies)
         body_names = [body["name"] for body in bodies]
         bbox = _bbox_statistics([body.get("bbox") or {} for body in raw_bodies])
+        # ``geometry_hash`` covers the deterministic inputs only: SolidCraft
+        # embeds session metadata in the exported files, so hashing their bytes
+        # would make an identical rebuild look like a geometry change.  The raw
+        # digests are still recorded (and Gate B verifies them) so any on-disk
+        # edit of model.sc/model.step invalidates the approval.
+        file_hashes = {
+            "semantic": _semantic_digest(bodies),
+            "model_sc": file_sha256(sc_path),
+            "model_step": file_sha256(step_path),
+        }
         artifact = GeometryArtifact(
             geometry_hash=compute_geometry_hash(
                 "solidcraft_commands",
                 body_names,
                 discovered,
-                {"semantic": _semantic_digest(bodies)},
+                {"semantic": file_hashes["semantic"]},
+                commands=steps,
             ),
             mode="solidcraft_commands",
             source_kind="sc",
@@ -509,6 +537,7 @@ class SolidCraftSession:
             parameters=discovered,
             model_sc=sc_path,
             model_step=step_path,
+            file_sha256=file_hashes,
             source_meta={"cad_unit": "mm", "bodies": bodies},
             notes="Built headless with solidcraft-cli; lengths converted from mm to SI metres",
         )
@@ -555,6 +584,11 @@ class SolidCraftSession:
         parameters = _parameters_from_inspect(inspect)
         for name, value in updates.items():
             parameters.setdefault(name, str(value))
+        file_hashes = {
+            "semantic": _semantic_digest(bodies),
+            "model_sc": file_sha256(design),
+            "model_step": file_sha256(destination),
+        }
         return {
             "total_volume_m3": _total_volume_m3(bodies),
             "volume_mm3": _total_volume_m3(bodies) / MM3_TO_M3,
@@ -568,8 +602,9 @@ class SolidCraftSession:
                 "solidcraft_commands",
                 [body["name"] for body in bodies],
                 parameters,
-                {"semantic": _semantic_digest(bodies)},
+                {"semantic": file_hashes["semantic"]},
             ),
+            "file_sha256": file_hashes,
             "step_path": destination,
             "cwd": str(self.root),
         }
@@ -590,15 +625,16 @@ class SolidCraftSession:
         previews = await self.render_views(out)
         parameters = _parameters_from_inspect(inspect)
         bodies = _bodies_si(inspect.get("bodies") or [])
+        file_hashes = {
+            "model_sc": file_sha256(design),
+            "model_step": file_sha256(step_path) if step_path.exists() else "",
+        }
         return GeometryArtifact(
             geometry_hash=compute_geometry_hash(
                 "external_import",
                 [body["name"] for body in bodies],
                 parameters,
-                {
-                    "sc": file_sha256(design),
-                    "step": file_sha256(step_path) if step_path.exists() else "",
-                },
+                file_hashes,
             ),
             mode="external_import",
             source_kind="sc",
@@ -615,6 +651,7 @@ class SolidCraftSession:
             parameters=parameters,
             model_sc=design,
             model_step=step_path if step_path.exists() else None,
+            file_sha256=file_hashes,
             source_meta={"cad_unit": "mm", "bodies": bodies},
             notes="Imported .sc design inspected headless; STEP companion exported from the same timeline",
         )
@@ -630,12 +667,13 @@ class SolidCraftSession:
         inspect = await self._call("inspect_design", {"timeline": True})
         previews = await self.render_views(out)
         bodies = _bodies_si(inspect.get("bodies") or [])
+        file_hashes = {"model_step": file_sha256(step)}
         return GeometryArtifact(
             geometry_hash=compute_geometry_hash(
                 "external_import",
                 [body["name"] for body in bodies],
                 {},
-                {"step": file_sha256(step)},
+                file_hashes,
             ),
             mode="external_import",
             source_kind="step",
@@ -649,6 +687,7 @@ class SolidCraftSession:
             sweep_eligibility=_parametric_sweep_eligibility({}, has_timeline=False),
             parameters={},
             model_step=step,
+            file_sha256=file_hashes,
             source_meta={"cad_unit": "mm", "bodies": bodies},
             notes=(
                 "Imported STEP file inspected headless; STEP has no parametric "

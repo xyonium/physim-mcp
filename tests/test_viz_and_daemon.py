@@ -1123,14 +1123,30 @@ def test_committed_static_viewer_bundle_is_present():
         assert "node_modules" not in path.read_text(encoding="utf-8", errors="ignore")
 
 
-def test_export_writes_a_valid_file_even_for_impossible_budget(project_dir: Path):
-    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=0.1)
+def test_export_rejects_an_impossible_size_budget(project_dir: Path):
+    """An unreachable ``max_size_mb`` must fail, not silently write 3x the budget."""
+    from physim_mcp.viz.export_html import ExportBudgetExceeded
+
+    html_path = project_dir / "viz" / "report.html"
+    before = html_path.read_bytes() if html_path.is_file() else None
+    with pytest.raises(ExportBudgetExceeded) as failure:
+        export_standalone_html(project_dir, RUN_OK, max_size_mb=0.1)
+    message = str(failure.value)
+    assert "max_size_mb=0.1" in message
+    assert "minimum achievable size is" in message
+    # No over-budget file may be published as if it succeeded.
+    after = html_path.read_bytes() if html_path.is_file() else None
+    assert after == before
+
+
+def test_export_trims_to_the_minimum_frames_when_the_budget_allows_it(project_dir: Path):
+    """The reduction ladder still produces a valid, in-budget report when it can."""
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=20.0)
     assert Path(result["html_path"]).is_file()
-    assert result["budget_satisfied"] is False
+    assert result["budget_satisfied"] is True
     content = Path(result["html_path"]).read_text(encoding="utf-8")
     assert "PHYSIM_EMBEDDED_BUNDLE" in content
     payload = json.loads(_extract_payload(content, "physim-bundle-payload"))
-    assert payload["meta"]["data_omitted"] is True
     assert payload["bundle"]["run_id"] == RUN_OK
 
 

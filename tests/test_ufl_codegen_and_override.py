@@ -493,7 +493,10 @@ def test_generated_source_reductions_interface_and_1d(tmp_path: Path) -> None:
     assert reduced_hash != transient_hash
     assert 'ctx.functions["T"]' not in reduced_source
     assert "/ ctx.dt" not in reduced_source
-    assert "310" in reduced_source  # declared initial/ambient temperature
+    # The isothermal temperature is the live operating-point scalar (so it can
+    # be swept); a hard-coded literal would freeze 310 K / 298.15 K.
+    assert 'ctx.params["T_operating"]' in reduced_source
+    assert "310" not in reduced_source
 
     interface_spec = _two_domain_interface_spec()
     interface_source, _ = generate_weak_form_source(interface_spec)
@@ -1428,3 +1431,262 @@ def test_zero_coupled_surface_flux_is_omitted() -> None:
     assert zero_source.split('"""', 2)[2] == plain_source.split('"""', 2)[2]
     assert "surface_theta_flux_0" not in zero_source
     assert "bulk_c_A_flux_0" not in zero_source
+
+
+# ---------------------------------------------------------------------------
+# Fix round: gamma_max-scaled surface diffusion, live operating temperature
+# ---------------------------------------------------------------------------
+
+
+def _pure_surface_rd_spec(gamma_max: float) -> ProjectSpec:
+    """Surface coverage species reacting + diffusing on one boundary, no uptake."""
+    return ProjectSpec(
+        name="surface-rd-gamma",
+        domain="sensor_rd",
+        dimension=2,
+        coordinate_system="cartesian",
+        characteristic_scales={
+            "L_x": 1.0e-3,
+            "L_y": 1.0e-3,
+            "area": 1.0e-6,
+            "units": "m",
+        },
+        parameters=[
+            ParameterDecl(name="D_s", value=1.0e-12, unit="m^2/s"),
+            ParameterDecl(name="k_src", value=1.0e-3, unit="1/s"),
+        ],
+        subdomains=[SubdomainSpec(name="Film", physical_tag=1)],
+        boundaries=[BoundarySpec(name="gamma", physical_tag=10)],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta",
+                interface="gamma",
+                representation="coverage",
+                # Declared ONLY here (never duplicated in spec.parameters).
+                gamma_max=ParameterDecl(
+                    name="Gamma_max", value=gamma_max, unit="mol/m^2"
+                ),
+                surface_diffusivity="D_s",
+                initial_value=0.0,
+                element_degree=1,
+            )
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta",
+                domain_or_interface="gamma",
+                expr="k_src",
+                unit="1/s",
+            )
+        ],
+        t_end=1.0,
+        dt=0.1,
+    )
+
+
+def test_coverage_surface_diffusion_carries_the_gamma_max_factor(tmp_path: Path) -> None:
+    """``Gamma*dtheta/dt``, ``-Gamma*S`` and ``Gamma*D_s*grad(theta)`` share units.
+
+    The surface residual lives in mol/(m^2*s), so the surface-diffusion term must
+    carry ``Gamma_max`` exactly like the transient and source terms.  Scaling
+    ``Gamma_max`` by 10 must therefore scale the assembled surface residual by
+    10 (before the fix the diffusion term was left unscaled).
+    """
+    gamma = 1.0e-5
+    spec = _pure_surface_rd_spec(gamma)
+    source, _ = generate_weak_form_source(spec)
+    assert '_submesh_param(ctx, "gamma", "Gamma_max")' in source
+    path = tmp_path / "weak_form_gamma.py"
+    path.write_text(source)
+
+    mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    space = fem.functionspace(mesh, ("Lagrange", 1))
+    theta = fem.Function(space)
+    theta.interpolate(lambda p: 0.2 + 0.1 * p[0])
+    previous = fem.Function(space)
+    previous.interpolate(lambda p: 0.2 + 0.1 * p[0])
+    parameters = {"Gamma_max": gamma, "D_s": 1.0e-12, "k_src": 1.0e-3}
+    context = FormContext(
+        mesh=mesh,
+        submeshes={"gamma": mesh},
+        dx_parent=ufl.Measure("dx", domain=mesh),
+        ds_parent=ufl.Measure("ds", domain=mesh),
+        dS_interfaces={"gamma": ufl.Measure("dS", domain=mesh)},
+        dx_surfaces={"gamma": ufl.Measure("dx", domain=mesh)},
+        spaces={"theta": space},
+        functions={"theta": theta},
+        prev_functions={"theta": previous},
+        test_functions={"theta": ufl.TestFunction(space)},
+        params={
+            name: fem.Constant(mesh, np.float64(value))
+            for name, value in parameters.items()
+        },
+        dt=fem.Constant(mesh, np.float64(0.1)),
+        coordinate_system="cartesian",
+        cell_tag_ids={"Film": 1},
+        facet_tag_ids={"gamma": 10},
+    )
+    bundle = load_weak_form_module(path)(context)
+    terms = bundle.residual_blocks[0].terms
+    # transient + diffusion + source, in that order
+    assert len(terms) == 3
+
+    def assemble_residual():
+        total = None
+        for term in terms:
+            vector = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(term))
+            vector.assemble()
+            array = vector.array.copy()
+            total = array if total is None else total + array
+        return total
+
+    baseline = assemble_residual()
+    assert np.linalg.norm(baseline) > 0.0
+    context.set_param("Gamma_max", 10.0 * gamma)
+    scaled = assemble_residual()
+    np.testing.assert_allclose(scaled, 10.0 * baseline, rtol=1.0e-12, atol=1.0e-18)
+
+
+def test_isothermal_temperature_is_the_live_operating_point(tmp_path: Path) -> None:
+    """A thermal-disabled model evaluates Arrhenius kinetics at the operating point.
+
+    The generated form must read ``ctx.params["T_operating"]`` (so the value can
+    be swept) instead of freezing ``thermal.initial_value`` / 298.15 K.
+    """
+    def spec(temperature: float) -> ProjectSpec:
+        return ProjectSpec(
+            name="isothermal-arrhenius",
+            domain="sensor_rd",
+            dimension=1,
+            coordinate_system="cartesian",
+            characteristic_scales={"L_x": 1.0e-3, "area": 1.0e-6, "units": "m"},
+            parameters=[
+                ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+                ParameterDecl(name="k_rxn", value=1.0e-3, unit="1/s"),
+                ParameterDecl(name="Ea", value=20000.0, unit="J/mol"),
+                ParameterDecl(name="R_gas", value=8.314, unit="J/(mol*K)"),
+            ],
+            subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+            boundaries=[
+                BoundarySpec(
+                    name="Left",
+                    predicate={"type": "plane", "axis": "x", "position": "min"},
+                )
+            ],
+            bulk_fields=[
+                BulkFieldSpec(
+                    name="c_A", domains=["Slab"], diffusivity="D_A", initial_value=1.0
+                )
+            ],
+            rate_laws=[
+                RateLawSpec(
+                    kind="bulk_source",
+                    target_field="c_A",
+                    domain_or_interface="Slab",
+                    expr="-k_rxn * exp(-Ea / (R_gas * T)) * c_A",
+                    unit="mol/(m^3*s)",
+                )
+            ],
+            operating_point={"temperature": temperature},
+            t_end=1.0,
+        )
+
+    low = spec(300.0)
+    high = spec(350.0)
+    low_source, _ = generate_weak_form_source(low)
+    high_source, _ = generate_weak_form_source(high)
+    assert 'ctx.params["T_operating"]' in low_source
+    assert "298.15" not in low_source
+    # The operating point is part of the spec hash, so the two models differ.
+    assert low_source != high_source
+
+    path = tmp_path / "weak_form_isothermal.py"
+    path.write_text(high_source)
+
+    def assemble_source(project_spec: ProjectSpec, temperature: float) -> float:
+        from physim_mcp.symbolic.override import _synthetic_context
+
+        context = _synthetic_context(project_spec)
+        # The synthetic context starts every field at zero; give c_A its
+        # declared initial value so the source term is non-trivial.
+        context.functions["c_A"].x.array[:] = 1.0
+        context.functions["c_A"].x.scatter_forward()
+        context.set_param("T_operating", temperature)
+        bundle = load_weak_form_module(path)(context)
+        source_terms = bundle.residual_blocks[0].terms
+        # transient, diffusion, source
+        vector = dolfinx.fem.petsc.assemble_vector(
+            dolfinx.fem.form(source_terms[2])
+        )
+        vector.assemble()
+        return float(np.linalg.norm(vector.array))
+
+    at_300 = assemble_source(high, 300.0)
+    at_350 = assemble_source(high, 350.0)
+    expected = math.exp(-20000.0 / 8.314 * (1.0 / 350.0 - 1.0 / 300.0))
+    assert at_350 / at_300 == pytest.approx(expected, rel=1.0e-9)
+    # A sweep can move the temperature without rebuilding the form.
+    at_400 = assemble_source(high, 400.0)
+    expected_400 = math.exp(-20000.0 / 8.314 * (1.0 / 400.0 - 1.0 / 300.0))
+    assert at_400 / at_300 == pytest.approx(expected_400, rel=1.0e-9)
+
+
+def test_unknown_observable_references_fail_codegen() -> None:
+    """An unknown field/region is a hard codegen error, never a silent stdout."""
+    from physim_mcp.symbolic.ufl_codegen import CodegenError
+
+    spec = _two_domain_interface_spec().model_copy(
+        update={
+            "observables": [
+                ObservableSpec(
+                    name="missing", kind="volume_average", field="c_X", region="Film"
+                )
+            ]
+        }
+    )
+    with pytest.raises(CodegenError, match="unknown field"):
+        generate_weak_form_source(spec)
+
+    spec = _two_domain_interface_spec().model_copy(
+        update={
+            "observables": [
+                ObservableSpec(
+                    name="elsewhere", kind="volume_average", field="c_A", region="nowhere"
+                )
+            ]
+        }
+    )
+    with pytest.raises(CodegenError, match="unknown region"):
+        generate_weak_form_source(spec)
+
+
+def test_spatially_varying_dirichlet_bc_is_interpolated_and_refreshable(
+    tmp_path: Path,
+) -> None:
+    """A parent-mesh parametric BC becomes a live ``fem.Function`` value."""
+    spec = _two_domain_interface_spec().model_copy(
+        update={
+            "boundaries": [BoundarySpec(name="electrode", physical_tag=3)],
+            "bcs": [
+                BCSpec(
+                    field="c_A",
+                    boundary="electrode",
+                    kind="dirichlet",
+                    expr="c_bulk * (2 + x)",
+                )
+            ],
+            "parameters": [
+                *_two_domain_interface_spec().parameters,
+                ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
+            ],
+        }
+    )
+    source, _ = generate_weak_form_source(spec)
+    assert "dirichlet_updates.append" in source
+    assert "dolfinx.fem.dirichletbc(function, dofs)" in source
+
+    path = tmp_path / "weak_form_spatial_bc.py"
+    digest, issues = validate_and_save_override(source, path, spec=spec)
+    assert digest
+    assert not [issue for issue in issues if issue.severity == "error"]

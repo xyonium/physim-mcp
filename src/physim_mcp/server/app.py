@@ -20,6 +20,7 @@ starting the server (``physim-mcp``) only pays for FastMCP and the schemas.
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, datetime, time as dt_time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -726,6 +727,55 @@ def _run_status_failure(
 
 
 _ACTIVE_JOB_STATUSES = frozenset({"RUNNING", "PENDING"})
+
+#: A run id is a single path component: no separators, no traversal.
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_run_id(project_dir: Path, run_id: str) -> str:
+    """Reject a run id that is not a single directory under ``runs/``."""
+    text = str(run_id or "").strip()
+    if not _RUN_ID_RE.match(text) or ".." in text:
+        raise ValueError(
+            f"invalid run_id {run_id!r}: expected a single path component matching "
+            "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no '/', '\\' or '..')"
+        )
+    runs_root = (Path(project_dir) / "runs").resolve()
+    candidate = (runs_root / text).resolve()
+    if not candidate.is_relative_to(runs_root):  # pragma: no cover - regex already blocks
+        raise ValueError(f"invalid run_id {run_id!r}: it escapes the project's runs/ directory")
+    return text
+
+
+def _upstream_hashes(record: ProjectRecord) -> dict[str, str]:
+    """The recorded upstream identity of a project (spec/weak-form/geometry/mesh)."""
+    return {
+        "spec_hash": str(record.spec_hash or ""),
+        "weak_form_hash": str(record.weak_form_hash or ""),
+        "geometry_hash": str(record.geometry_hash or ""),
+        "mesh_hash": str(record.mesh_hash or ""),
+    }
+
+
+def _assert_upstream_unchanged(
+    before: Mapping[str, str], current: ProjectRecord, scope: Sequence[str]
+) -> None:
+    """Fail when an upstream artifact changed while a build was running."""
+    after = _upstream_hashes(current)
+    changed = [name for name in scope if before.get(name, "") != after.get(name, "")]
+    if changed:
+        detail = ", ".join(
+            f"{name} {before.get(name, '<none>')!r} -> {after.get(name, '<none>')!r}"
+            for name in changed
+        )
+        raise ConflictError(
+            "the project was modified while this build was running ("
+            + detail
+            + "); the stale artifact was not published. Re-run the build against the "
+            "current spec/geometry."
+        )
+
+
 #: Bound the `.runtime/jobs` scan for a run whose job id is not recorded.
 _JOB_SCAN_LIMIT = 256
 
@@ -1024,8 +1074,11 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             from physim_mcp.symbolic.override import validate_and_save_override
 
             try:
+                # Static AST validation only: user Python must not run inside the
+                # MCP server before the user approved Gate A (spec §3).  The
+                # synthetic-mesh dry run happens in confirm_gate_a.
                 digest, issues = validate_and_save_override(
-                    source, target, spec=record.spec
+                    source, target, spec=record.spec, run_dry_run=False
                 )
             except ValueError as exc:
                 return _error_envelope("invalid_override", str(exc), record=record)
@@ -1110,11 +1163,16 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             project_dir = store.project_dir(project_id)
             from physim_mcp.geometry.service import geometry_build as build_geometry
 
+            before = _upstream_hashes(record)
             artifact = await build_geometry(
                 project_dir, mode, payload or {}, spec=record.spec
             )
             fresh = store.get_project(project_id)
             require_gate_a(fresh)
+            # Publishing geometry built from an older spec must never overwrite a
+            # newer spec's state: anything that changed the upstream identity
+            # while the build ran is a conflict.
+            _assert_upstream_unchanged(before, fresh, ("spec_hash", "weak_form_hash"))
             fresh.geometry = artifact
             fresh.geometry_hash = artifact.geometry_hash
             store.invalidate_downstream(fresh, WorkflowStage.GEOMETRY_READY)
@@ -1134,9 +1192,11 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             project_dir = store.project_dir(project_id)
             from physim_mcp.geometry.service import geometry_import as import_geometry
 
+            before = _upstream_hashes(record)
             artifact = await import_geometry(project_dir, source_path, spec=record.spec)
             fresh = store.get_project(project_id)
             require_gate_a(fresh)
+            _assert_upstream_unchanged(before, fresh, ("spec_hash", "weak_form_hash"))
             fresh.geometry = artifact
             fresh.geometry_hash = artifact.geometry_hash
             store.invalidate_downstream(fresh, WorkflowStage.GEOMETRY_READY)
@@ -1199,6 +1259,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             project_dir = store.project_dir(project_id)
             from physim_mcp.mesh.mesher import generate_mesh
 
+            before = _upstream_hashes(record)
             artifact = generate_mesh(
                 project_dir,
                 record.spec,
@@ -1208,6 +1269,9 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             )
             fresh = store.get_project(project_id)
             require_gate_a(fresh)
+            _assert_upstream_unchanged(
+                before, fresh, ("spec_hash", "weak_form_hash", "geometry_hash")
+            )
             fresh.mesh = artifact
             fresh.mesh_hash = artifact.mesh_hash
             store.invalidate_downstream(fresh, WorkflowStage.MESH_BC_REVIEW)
@@ -1252,8 +1316,8 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         try:
             record = store.get_project(project_id)
             require_gate_a(record)
-            require_gate_b(record)
             project_dir = store.project_dir(project_id)
+            require_gate_b(record, project_dir)
 
             from physim_mcp.runtime.worker import submit_sim_job as submit
             from physim_mcp.solver import default_registry
@@ -1317,7 +1381,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         try:
             record = store.get_project(project_id)
             require_gate_a(record)
-            require_gate_b(record)
+            require_gate_b(record, store.project_dir(project_id))
             envelope = _resolve_sweep_envelope(record, sweep_envelope)
             _validate_sweep_envelope(record, envelope)
 
@@ -1417,6 +1481,10 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                     record=record,
                 )
             project_dir = store.project_dir(project_id)
+            try:
+                target = _validate_run_id(project_dir, target)
+            except ValueError as exc:
+                return _error_envelope("invalid_run_id", str(exc), record=record)
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
@@ -1499,6 +1567,10 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                     record=record,
                 )
             project_dir = store.project_dir(project_id)
+            try:
+                target = _validate_run_id(project_dir, target)
+            except ValueError as exc:
+                return _error_envelope("invalid_run_id", str(exc), record=record)
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
@@ -1612,6 +1684,10 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                     record=record,
                 )
             project_dir = store.project_dir(project_id)
+            try:
+                target = _validate_run_id(project_dir, target)
+            except ValueError as exc:
+                return _error_envelope("invalid_run_id", str(exc), record=record)
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
@@ -1623,10 +1699,17 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             if failure is not None:
                 return failure
 
-            from physim_mcp.viz.export_html import export_standalone_html
+            from physim_mcp.viz.export_html import (
+                ExportBudgetExceeded,
+                export_standalone_html,
+            )
 
             try:
                 result = export_standalone_html(project_dir, target, max_size_mb)
+            except ExportBudgetExceeded as exc:
+                return _error_envelope(
+                    "export_budget_exceeded", str(exc), record=record, run_id=target
+                )
             except ValueError as exc:
                 return _error_envelope(
                     "invalid_export_request", str(exc), record=record, run_id=target
@@ -1669,8 +1752,13 @@ def _reconcile_solved(
 
     Only the run the project currently points at may advance the stage: a late
     completion of an older job must never overwrite ``last_run_id`` or claim
-    that the latest (possibly cancelled) run was solved.
+    that the latest (possibly cancelled) run was solved.  The run must also
+    still describe the *current* project (both gates approved and the recorded
+    ``spec/weak_form/geometry/mesh`` hashes unchanged) - a job launched before
+    the user edited the project must not mark the edited project as solved.
     """
+    project_dir = store.project_dir(project_id)
+    manifest = _run_manifest(project_dir, run_id) or {}
 
     def mutate(record: ProjectRecord) -> bool:
         changed = False
@@ -1680,16 +1768,37 @@ def _reconcile_solved(
         if run_id and record.last_run_id is None:
             record.last_run_id = run_id
             changed = True
-        if (
+        solved_ok = (
             run_id
             and run_id == record.last_run_id
             and record.stage < WorkflowStage.SOLVED
-        ):
+            and bool(record.gate_a_approved)
+            and bool(record.gate_b_approved)
+            and not _manifest_superseded(record, manifest)
+        )
+        if solved_ok:
             record.stage = WorkflowStage.SOLVED
             changed = True
         return changed
 
     return _mutate_project(store, project_id, mutate)
+
+
+def _manifest_superseded(
+    record: ProjectRecord, manifest: Mapping[str, Any]
+) -> bool:
+    """True when a run manifest describes a project state that no longer exists."""
+    if not manifest:
+        return True
+    current = _upstream_hashes(record)
+    recorded = {
+        name: str(manifest.get(name) or "") for name in current
+    }
+    for name, expected in current.items():
+        value = recorded.get(name, "")
+        if value and expected and value != expected:
+            return True
+    return False
 
 
 def main() -> None:

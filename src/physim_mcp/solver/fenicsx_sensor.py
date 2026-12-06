@@ -108,7 +108,11 @@ from physim_mcp.solver.submeshes import (
     build_mixed_domain_topology,
     build_topology_from_mesh,
 )
-from physim_mcp.symbolic.pint_checker import _constant_value
+from physim_mcp.symbolic.pint_checker import (
+    _constant_value,
+    collect_si_parameters,
+    parameter_value_to_si,
+)
 from physim_mcp.symbolic.ufl_codegen import generate_weak_form_source, load_weak_form_module
 
 __all__ = [
@@ -727,17 +731,23 @@ class _MixedDomainRun:
 
     def _build_context(self) -> None:
         mesh = self.mesh
+        # Every Constant is created from the canonical SI value of its declared
+        # parameter.  Use the raw ``parameter.value`` here and a spec that says
+        # ``D_A = 1 mm^2/s`` would be solved as 1 m^2/s.
+        si_values = collect_si_parameters(self.spec)
+        constant_names = {parameter.name for parameter in self.spec.parameters}
+        constant_names.update(
+            field.gamma_max.name
+            for field in self.spec.surface_fields
+            if field.gamma_max is not None
+        )
+        constant_names.add("T_operating")
         self.params: dict[str, Any] = {
-            parameter.name: dolfinx.fem.Constant(mesh, np.float64(parameter.value))
-            for parameter in self.spec.parameters
+            name: dolfinx.fem.Constant(mesh, np.float64(float(si_values[name])))
+            for name in sorted(constant_names)
+            if name in si_values
         }
         self.params.setdefault("t", dolfinx.fem.Constant(mesh, np.float64(0.0)))
-        self.params.setdefault(
-            "T_operating",
-            dolfinx.fem.Constant(
-                mesh, np.float64(float(self.spec.operating_point.temperature))
-            ),
-        )
         self.point_scalars: dict[str, Any] = {}
         for field_spec in self.spec.surface_fields:
             if self.spec.dimension == 1:
@@ -772,9 +782,17 @@ class _MixedDomainRun:
         self._initialise_fields()
 
     def _area_scale(self) -> float:
+        """Cross-section area applied to 1D integrands (m^2)."""
         configured = self.options.get("area_scale")
         if configured is not None:
             return float(configured)
+        # ``analyze_symbolic`` proposes ``observable_scaling["area_scale"]`` for
+        # the 1D reduction; honouring it is what makes the suggested patch work
+        # without also hand-editing characteristic_scales.
+        scaling = self.spec.observable_scaling.get("area_scale")
+        if isinstance(scaling, (int, float)) and not isinstance(scaling, bool):
+            if float(scaling) > 0.0:
+                return float(scaling)
         area = self.spec.characteristic_scales.area
         return float(area) if area is not None else 1.0
 
@@ -839,8 +857,16 @@ class _MixedDomainRun:
 
     # -- supplementary Dirichlet conditions ------------------------------
     def _supplementary_dirichlet_bcs(self) -> list[Any]:
-        """BCs the generated module cannot build (submesh-restricted spaces)."""
+        """BCs the generated module cannot build (submesh-restricted spaces).
+
+        A codim-0 (region) submesh has no parent facet tags it can locate dofs
+        from, so those Dirichlet conditions are built here.  Parameter-driven and
+        spatially varying values (``"c_bulk * (1 + x)"``) are interpolated into a
+        ``fem.Function`` and registered in :attr:`_dirichlet_field_updates` so a
+        sweep or a transient step re-interpolates them from the live constants.
+        """
         bcs: list[Any] = []
+        self._dirichlet_field_updates: list[Any] = []
         fdim = self.topology.tdim - 1
         for bc_spec in self.spec.bcs:
             if bc_spec.kind != "dirichlet":
@@ -849,14 +875,27 @@ class _MixedDomainRun:
             space = getattr(self, "spaces", {}).get(field_name) or getattr(
                 self, "spaces", {}
             ).get(bc_spec.field)
-            if space is None or space.mesh is self.mesh:
+            if space is None:
+                raise ValueError(
+                    f"Dirichlet BC references unknown field {bc_spec.field!r} "
+                    f"(known fields: {sorted(getattr(self, 'spaces', {}))})"
+                )
+            if space.mesh is self.mesh:
+                # The generated _make_dirichlet (parent mesh) owns this one.
                 continue
             region = self._region_for_space(space)
             if region is None or not region.boundary_facets:
-                continue
+                raise ValueError(
+                    f"Dirichlet BC on {bc_spec.boundary!r} for {bc_spec.field!r} "
+                    "targets a submesh whose facets cannot be mapped back to the "
+                    "parent mesh"
+                )
             tag = self.topology.facet_tag_ids.get(bc_spec.boundary)
             if tag is None:
-                continue
+                raise ValueError(
+                    f"Dirichlet BC region {bc_spec.boundary!r} is not bound to a "
+                    f"facet tag (bound: {sorted(self.topology.facet_tag_ids)})"
+                )
             parent_facets = np.flatnonzero(self.topology.facet_tag_values == int(tag))
             sub_facets = np.asarray(
                 sorted(
@@ -867,17 +906,46 @@ class _MixedDomainRun:
                 dtype=np.int32,
             )
             if sub_facets.size == 0:
-                continue
-            value = _constant_value(bc_spec.expr)
-            if value is None:
-                self.warnings.append(
-                    f"Dirichlet BC on {bc_spec.boundary!r} for {bc_spec.field!r} is "
-                    "spatially varying; only constant submesh BCs are supported"
+                raise ValueError(
+                    f"Dirichlet BC region {bc_spec.boundary!r} matches zero facets "
+                    f"of submesh {region.key!r}; the declared predicate selects no "
+                    "boundary of this mesh"
                 )
-                continue
             dofs = dolfinx.fem.locate_dofs_topological(space, fdim, sub_facets)
-            bcs.append(dolfinx.fem.dirichletbc(float(value), dofs, space))
+            value = _constant_value(bc_spec.expr)
+            if value is not None:
+                bcs.append(dolfinx.fem.dirichletbc(float(value), dofs, space))
+                continue
+            ufl_value = _expr_to_ufl(
+                bc_spec.expr,
+                mesh=space.mesh,
+                params=self.params,
+                path=f"bcs:{bc_spec.boundary}",
+            )
+            function = dolfinx.fem.Function(space)
+            points = space.element.interpolation_points
+            if callable(points):
+                points = points()
+            expression = dolfinx.fem.Expression(ufl_value, points)
+            function.interpolate(expression)
+            self._dirichlet_field_updates.append((function, expression, space))
+            # ``V=None`` means "the value's own space", which is exactly the
+            # submesh space here; passing V explicitly breaks on the Function
+            # overload in DOLFINx >= 0.11.
+            bcs.append(dolfinx.fem.dirichletbc(function, dofs))
         return bcs
+
+    def _refresh_dirichlet_updates(self) -> None:
+        """Re-interpolate parametric/spatial Dirichlet values after a change."""
+        context = getattr(self, "context", None)
+        if context is None:
+            return
+        for function, expression in getattr(context, "dirichlet_updates", ()) or ():
+            function.interpolate(expression)
+        for function, expression, _space in getattr(
+            self, "_dirichlet_field_updates", ()
+        ) or ():
+            function.interpolate(expression)
 
     def _region_for_space(self, space: Any) -> RegionSubmesh | None:
         for region in self.topology.region_submeshes.values():
@@ -897,8 +965,15 @@ class _MixedDomainRun:
                 "functionals": {},
                 "dependent_blocks": [],
             }
+            # ``position: "min"/"max"`` and internal ``between: [A, B]``
+            # predicates carry no numeric coordinate in the spec; the exact 0D
+            # point is resolved from the mesh's own facet tags.
+            coordinate = self._resolve_point_coordinate(
+                block.interface, float(block.point_coord)
+            )
+            coupling["point_coord"] = coordinate
             for name, space in self.spaces.items():
-                functional = self._point_functional(name, space, float(block.point_coord))
+                functional = self._point_functional(name, space, coordinate)
                 if functional is not None:
                     coupling["functionals"][name] = functional
             for block_index, residual_block in enumerate(self.bundle.residual_blocks):
@@ -955,6 +1030,49 @@ class _MixedDomainRun:
             constant = self.point_scalars.get(name)
             if constant is not None:
                 constant.value = float(value)
+
+    def _resolve_point_coordinate(self, region: str, fallback: float) -> float:
+        """Exact 1D coordinate of a point boundary/interface from the mesh tags.
+
+        A 1D mesh tags its 0D end points and internal interfaces as facets, so
+        the physical coordinate of ``region`` is a property of the mesh, not of
+        the (possibly symbolic) spec predicate.  Resolving it here makes the
+        standard ``{"type": "plane", "axis": "x", "position": "max"}`` and
+        ``between: [A, B]`` predicates work without a non-standard point hint.
+        """
+        if self.spec.dimension != 1:
+            return float(fallback)
+        tag = self.topology.facet_tag_ids.get(region)
+        if tag is None:
+            return float(fallback)
+        entities = np.flatnonzero(self.topology.facet_tag_values == int(tag))
+        coordinates = _vertex_coordinates(self.mesh)
+        if coordinates.size == 0:  # pragma: no cover - empty mesh
+            return float(fallback)
+        values = (
+            np.asarray(coordinates[entities, 0], dtype=float)
+            if entities.size
+            else np.empty(0, dtype=float)
+        )
+        # The owning rank of a 1D end point is a single rank, so the tag may
+        # match nothing locally while matching exactly one vertex globally.  The
+        # resolution must therefore be an *identical* collective on every rank.
+        local_min = float(values.min()) if values.size else math.inf
+        local_max = float(values.max()) if values.size else -math.inf
+        count = int(self.comm.allreduce(int(values.size), op=MPI.SUM))
+        low = float(self.comm.allreduce(local_min, op=MPI.MIN))
+        high = float(self.comm.allreduce(local_max, op=MPI.MAX))
+        if count == 0 or not math.isfinite(low) or not math.isfinite(high):
+            raise ValueError(
+                f"region {region!r} is bound to facet tag {int(tag)} but matches no "
+                "mesh entity; the declared predicate selects no point of this mesh"
+            )
+        if abs(high - low) > 1.0e-12 * max(1.0, abs(high)):
+            raise ValueError(
+                f"region {region!r} matches {count} points spanning x=[{low}, {high}]; "
+                "a 0D point value requires exactly one coordinate"
+            )
+        return float(0.5 * (low + high))
 
     def _point_functional(
         self, name: str, space: Any, coordinate: float
@@ -1191,6 +1309,7 @@ class _MixedDomainRun:
     def _set_time(self, time: float) -> None:
         self.time = float(time)
         self.context.set_param("t", float(time))
+        self._refresh_dirichlet_updates()
 
     def _snapshot(self) -> dict[str, Any]:
         return {
@@ -1236,9 +1355,12 @@ class _MixedDomainRun:
         measure = entry.get("measure")
         if measure is None:
             field_name = str(entry.get("field", ""))
-            coordinate = float(entry.get("point_coord") or 0.0)
             if field_name in self._theta_now:
+                # A 0D scalar-block species *is* a point value.
                 return scale * float(self._theta_now[field_name])
+            coordinate = self._resolve_point_coordinate(
+                str(entry.get("region") or ""), float(entry.get("point_coord") or 0.0)
+            )
             space = self.spaces.get(field_name)
             if space is None:
                 return 0.0
@@ -1287,6 +1409,76 @@ class _MixedDomainRun:
                     return domain
         return None
 
+    def _bcs_by_field(self) -> dict[str, list[Any]]:
+        grouped: dict[str, list[Any]] = {}
+        for bc in self.bcs or ():
+            space = getattr(bc, "function_space", None)
+            if space is None:
+                continue
+            for name, candidate in self.spaces.items():
+                if _same_space(space, candidate):
+                    grouped.setdefault(name, []).append(bc)
+                    break
+        return grouped
+
+    def _dirichlet_reaction_fluxes(self) -> dict[str, float]:
+        """Exact discrete reaction flux through every essential boundary.
+
+        A Dirichlet BC constrains a dof instead of solving its row, so the
+        boundary exchange it represents is invisible to the weak-form fluxes.
+        At convergence every free row is zero, hence the residual summed over
+        the *constrained* rows equals the net exchange (with the outward-positive
+        convention ``delta_storage + dt*sum(flux) - dt*reaction == 0``).
+        """
+        grouped = self._bcs_by_field()
+        if not grouped:
+            return {}
+        fluxes: dict[str, float] = {}
+        for name, bcs in grouped.items():
+            space = self.spaces.get(name)
+            blocks = [
+                block
+                for block in self.bundle.residual_blocks
+                if block.unknown_name == name
+            ]
+            if space is None or not blocks:
+                continue
+            dofs: set[int] = set()
+            for bc in bcs:
+                dofs.update(int(dof) for dof in np.asarray(_bc_dofs(bc)).reshape(-1))
+            if not dofs:
+                continue
+            index_map = space.dofmap.index_map
+            n_local = int(index_map.size_local)
+            vector = dolfinx.fem.petsc.create_vector(space)
+            try:
+                with vector.localForm() as local:
+                    local.array[:] = 0.0
+                for block in blocks:
+                    for term in block.terms:
+                        dolfinx.fem.petsc.assemble_vector(
+                            vector,
+                            dolfinx.fem.form(
+                                term, entity_maps=list(self.entity_maps)
+                            ),
+                        )
+                vector.ghostUpdate(
+                    PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE
+                )
+                vector.ghostUpdate(
+                    PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
+                )
+                array = np.asarray(vector.array, dtype=float)
+                total = float(
+                    sum(array[dof] for dof in dofs if 0 <= dof < n_local)
+                )
+            finally:
+                vector.destroy()
+            total = float(self.comm.allreduce(total, op=MPI.SUM))
+            prefix = "thermal" if name == "T" else f"bulk_{name}"
+            fluxes[f"{prefix}_flux_dirichlet"] = -total
+        return fluxes
+
     def _conservation_values(self) -> dict[str, float]:
         values: dict[str, float] = {}
         for key, expr in (self.bundle.conservation_terms or {}).items():
@@ -1294,6 +1486,10 @@ class _MixedDomainRun:
                 values[key] = self._assemble(expr)
             except Exception as error:  # pragma: no cover - diagnostics only
                 self.warnings.append(f"conservation diagnostic {key!r} failed: {error}")
+        try:
+            values.update(self._dirichlet_reaction_fluxes())
+        except Exception as error:  # pragma: no cover - diagnostics only
+            self.warnings.append(f"Dirichlet reaction flux failed: {error}")
         if self.scalar_couplings:
             area = float(self.context.area_scale)
             thetas = self._theta_values()
@@ -1999,6 +2195,9 @@ class _MixedDomainRun:
             metrics["thermal_inventory_final"] = final
         kpis, kpi_details = self._run_kpis(metrics)
         diagnostics: dict[str, Any] = {
+            # Generated-module notes (e.g. whether an essential BC made the
+            # species balance an open system).
+            **dict(getattr(self.bundle, "diagnostics", {}) or {}),
             "solver_path": self.solver_path,
             "solver": {
                 "petsc_options": _petsc_options(self.options),
@@ -2017,13 +2216,19 @@ class _MixedDomainRun:
                     else float(self._theta_now[coupling["block"].name]),
                     "representation": coupling["block"].representation,
                     "gamma_max": float(coupling["gamma_max"]),
-                    "point_coord": float(coupling["block"].point_coord),
+                    "point_coord": float(
+                        coupling.get("point_coord", coupling["block"].point_coord)
+                    ),
                     "interface": coupling["block"].interface,
                 }
                 for coupling in self.scalar_couplings
             },
             "field_stats": stats,
             "bounds_violations": violations,
+            "geometry": {
+                "coordinate_system": self.spec.coordinate_system,
+                "area_scale": float(self.context.area_scale),
+            },
             "conservation_terms": conservation_terms,
             "conservation_history": self._conservation_history,
             "energy": energy,
@@ -2549,6 +2754,8 @@ def _parse_conservation_key(key: str) -> tuple[str, str] | None:
         return "thermal", "inventory"
     if key.endswith("_inventory") and key.startswith("thermal"):
         return "thermal", "inventory"
+    if key.startswith("thermal") and "_flux" in key:
+        return "thermal", "flux"
     return None
 
 
@@ -3401,13 +3608,17 @@ class CompiledSweepSession:
                     target.value = float(parameter.value)
                     break
             # Live fem.Constant update, including any submesh copies: no UFL
-            # recompilation and no form rebuild.
-            run.context.set_param(parameter.name, float(parameter.value))
-        baseline.operating_point = spec.operating_point.model_copy(deep=True)
-        if "T_operating" in run.context.params and "T_operating" not in declared:
+            # recompilation and no form rebuild.  The declared unit is converted
+            # to SI exactly like the baseline constants were.
             run.context.set_param(
-                "T_operating", float(spec.operating_point.temperature)
+                parameter.name,
+                parameter_value_to_si(spec, parameter.name, float(parameter.value)),
             )
+        baseline.operating_point = spec.operating_point.model_copy(deep=True)
+        run.context.set_param(
+            "T_operating", float(collect_si_parameters(spec)["T_operating"])
+        )
+        run._refresh_dirichlet_updates()
 
 
 class FenicsxMixedDomainSensorAdapter:

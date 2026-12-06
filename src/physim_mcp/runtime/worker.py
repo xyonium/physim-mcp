@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 import signal
 import sys
@@ -370,6 +371,48 @@ def _detach_job_from_project(workspace_root: Path, project_id: str, job_id: str)
     return _mutate_project(workspace_root, project_id, mutate)
 
 
+def _run_manifest_hashes(workspace_root: Path, project_id: str, run_id: str) -> dict[str, str]:
+    """The ``spec/weak_form/geometry/mesh`` hashes recorded in a run manifest."""
+    if not run_id:
+        return {}
+    path = workspace_root / project_id / "runs" / run_id / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {
+        name: str(payload.get(name) or "")
+        for name in ("spec_hash", "weak_form_hash", "geometry_hash", "mesh_hash")
+    }
+
+
+def _run_is_superseded(
+    record: ProjectRecord, recorded: Mapping[str, str]
+) -> bool:
+    """True when the completed run no longer describes the live project.
+
+    A job launched before the user edited the spec, re-approved a gate or
+    rebuilt the geometry/mesh must never move the *edited* project to SOLVED.
+    """
+    if not (record.gate_a_approved and record.gate_b_approved):
+        return True
+    current = {
+        "spec_hash": str(record.spec_hash or ""),
+        "weak_form_hash": str(record.weak_form_hash or ""),
+        "geometry_hash": str(record.geometry_hash or ""),
+        "mesh_hash": str(record.mesh_hash or ""),
+    }
+    for name, expected in current.items():
+        value = str(recorded.get(name) or "")
+        if value and expected and value != expected:
+            return True
+    return False
+
+
 def _record_project_outcome(
     workspace_root: Path,
     project_id: str,
@@ -385,8 +428,11 @@ def _record_project_outcome(
     and appends its ``run_id`` to ``run_ids``, but it must not overwrite a newer
     ``last_run_id`` nor claim that the newer (possibly cancelled) run was
     solved.  Only a job whose ``run_id`` is the project's current run — or a
-    project that has no run yet — may advance the stage to ``SOLVED``.
+    project that has no run yet — may advance the stage to ``SOLVED``, and only
+    while both gates are approved and the run's recorded hashes still match the
+    project's current hashes.
     """
+    recorded_hashes = _run_manifest_hashes(workspace_root, project_id, run_id)
 
     def mutate(record: ProjectRecord) -> bool:
         record.active_jobs = [item for item in record.active_jobs if item != job_id]
@@ -395,7 +441,8 @@ def _record_project_outcome(
                 record.run_ids = [*record.run_ids, run_id]
             if run_id and record.last_run_id in {None, "", run_id}:
                 record.last_run_id = run_id
-                record.stage = WorkflowStage.SOLVED
+                if not _run_is_superseded(record, recorded_hashes):
+                    record.stage = WorkflowStage.SOLVED
         metadata = dict(record.metadata or {})
         metadata["last_job_id"] = job_id
         metadata["last_job_status"] = status.value

@@ -2064,8 +2064,14 @@ def generate_mesh(
             if key not in {"n_cells", "n_elements", "n_nodes"}
         },
     }
+    mesh_bytes = msh_path.read_bytes()
+    mesh_file_sha256 = hashlib.sha256(mesh_bytes).hexdigest()
+    # Recorded so Gate B can prove the on-disk domain.msh is still the one that
+    # was approved (mesh_hash is a semantic hash; this is the raw file digest).
+    predicate_report["mesh_file_sha256"] = mesh_file_sha256
+    predicate_report["cad_file_sha256"] = dict(geom.file_sha256 or {})
     digest = hashlib.sha256()
-    digest.update(msh_path.read_bytes())
+    digest.update(mesh_bytes)
     digest.update(
         json.dumps(semantic, sort_keys=True, separators=(",", ":"), default=str).encode(
             "utf-8"
@@ -2087,6 +2093,7 @@ def generate_mesh(
         "coordinate_system": source.coordinate_system,
         "msh_path": f"{MESH_DIRNAME}/{MSH_FILENAME}",
         "mesh_hash": mesh_hash,
+        "mesh_file_sha256": mesh_file_sha256,
         "mesh_size": resolved_mesh_size,
         "local_refinements": applied_refinements,
         "geometry": {

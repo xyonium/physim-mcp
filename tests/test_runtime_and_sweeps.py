@@ -200,7 +200,31 @@ def sensor_workspace(tmp_path_factory):
     mesh = generate_mesh(project_dir, spec, geom, mesh_size=MESH_SIZE)
     workspace_root = root / "workspace"
     store = WorkspaceStore(workspace_root)
-    store.create_project("sensor sweep", project_id="sensor-sweep", spec=spec)
+    record = store.create_project("sensor sweep", project_id="sensor-sweep", spec=spec)
+    # A run is only launched after Gate A + Gate B, so record both approvals: a
+    # completed job never advances an unapproved project to SOLVED.
+    from physim_mcp.schemas.artifacts import GateApproval
+
+    record.geometry_hash = geom.geometry_hash
+    record.mesh_hash = mesh.mesh_hash
+    record.gate_a_approved = True
+    record.gate_a_approval = GateApproval(
+        gate="A",
+        approved=True,
+        note="fixture approval",
+        spec_hash=record.spec_hash,
+        weak_form_hash=record.weak_form_hash,
+    )
+    record.gate_b_approved = True
+    record.gate_b_approval = GateApproval(
+        gate="B",
+        approved=True,
+        note="fixture approval",
+        geometry_hash=record.geometry_hash,
+        mesh_hash=record.mesh_hash,
+    )
+    saved = store.save_project(record, record.revision)
+    assert saved.gate_a_approved and saved.gate_b_approved
     return SimpleNamespace(
         root=root,
         project_dir=project_dir,
@@ -734,8 +758,9 @@ def test_solidcraft_geometry_sweep_rebuilds_parametric_timeline(tmp_path):
         max_points=4,
         kpis=["S_inf"],
     )
+    runner_spec = spec.model_copy(update={"sweep_envelope": envelope})
     runner = SweepRunner(
-        spec=spec.model_copy(update={"sweep_envelope": envelope}),
+        spec=runner_spec,
         geometry=geometry,
         mesh=baseline,
         envelope=envelope,
@@ -750,6 +775,15 @@ def test_solidcraft_geometry_sweep_rebuilds_parametric_timeline(tmp_path):
         (project_dir / "runs" / "sc-sweep" / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest.status == RunStatus.COMPLETED
+    # The top-level sweep record carries the *approved baseline* identity, not
+    # the rebuilt point_000 geometry/mesh: that is what the visualization hash
+    # gate compares with project.json.
+    from physim_mcp.schemas.expr import hash_canonical
+
+    assert manifest.spec_hash == hash_canonical(runner_spec)
+    assert manifest.mesh_hash == baseline.mesh_hash
+    assert manifest.geometry_hash == geometry.geometry_hash
+    assert result.spec_hash == hash_canonical(runner_spec)
     checks = manifest.diagnostics["sweep"]["topology_checks"]
     assert [check["ok"] for check in checks] == [True, True]
     assert all(check["interface_tags"] == ["Bond"] for check in checks)

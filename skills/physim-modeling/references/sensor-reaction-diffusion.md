@@ -218,9 +218,15 @@ $$D(T)=D_0e^{-E_a/(RT)},\qquad
 k_{\text{ads}}(T)=k_{\text{ads},0}e^{-E_{\text{ads}}/(RT)},\qquad
 k_{\text{des}}(T)=k_{\text{des},0}e^{-E_{\text{des}}/(RT)}$$
 
-**Langmuir steady coverage** (the benchmark target):
+**Langmuir steady coverage** (the benchmark target, with catalytic consumption
+when $k_{\text{cat}}>0$):
 
-$$\theta_\infty=\frac{k_{\text{ads}}c_A}{k_{\text{ads}}c_A+k_{\text{des}}}$$
+$$\theta_\infty=\frac{k_{\text{ads}}c_A}{k_{\text{ads}}c_A+k_{\text{des}}+k_{\text{cat}}}$$
+
+With $k_{\text{cat}}=0$ this reduces to the classic
+$k_{\text{ads}}c_A/(k_{\text{ads}}c_A+k_{\text{des}})$; leaving the catalytic
+term out understates the steady response whenever the surface reaction is
+active.
 
 **Readout proxy.** Chemiresistive response is usually modelled as
 $S = \Delta R/R_0 = \beta\,\bar\theta$ (or $\beta\theta^{1/2}$ for

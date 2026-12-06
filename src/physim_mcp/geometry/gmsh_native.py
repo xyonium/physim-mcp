@@ -36,7 +36,7 @@ from datetime import timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from physim_mcp.geometry.solidcraft_bridge import compute_geometry_hash
+from physim_mcp.geometry.solidcraft_bridge import compute_geometry_hash, file_sha256 as _file_sha256
 from physim_mcp.schemas.artifacts import GeometryArtifact, utcnow
 
 __all__ = [
@@ -730,8 +730,9 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
     ).hexdigest()
     parameters = dict(document["parameters"])
     body_names = [str(region["name"]) for region in document["regions"]]
+    file_hashes = {"native_spec": spec_digest}
     geometry_hash = compute_geometry_hash(
-        "gmsh_native", body_names, parameters, {"native_spec": spec_digest}
+        "gmsh_native", body_names, parameters, file_hashes
     )
     sweep_eligibility = {
         "geometry_parametric": True,
@@ -757,6 +758,7 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
         parameters=parameters,
         native_spec_path=spec_path,
         native_spec=document,
+        file_sha256=file_hashes,
         source_meta={
             "cad_unit": "m",
             "regions": document["regions"],
@@ -770,4 +772,11 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
 
     _render_schematic(document, schematic_path)
     _write_json(spec_path, document)
+    # The gate check compares raw file bytes, so record the concrete digest of
+    # ``native_spec.json`` (the hash above uses the deterministic document
+    # digest so an unchanged rebuild keeps its geometry identity).
+    artifact.file_sha256 = {
+        **artifact.file_sha256,
+        "native_spec": _file_sha256(spec_path),
+    }
     return artifact

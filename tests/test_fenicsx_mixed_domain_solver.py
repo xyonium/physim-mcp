@@ -162,7 +162,9 @@ def _two_domain_spec(reverse: bool = False, surface_diffusivity: float = 0.0) ->
                 name="CatalyticInterface",
                 plus_domain="SensingFilm",
                 minus_domain="Substrate",
-                species_sides={"c_A": "plus", "theta": "plus"},
+                # species_sides lists *bulk* species only; the surface coverage
+                # theta lives on the interface itself.
+                species_sides={"c_A": "plus"},
                 coupling="one_sided_exchange",
             )
         ],
@@ -201,7 +203,9 @@ def _two_domain_spec(reverse: bool = False, surface_diffusivity: float = 0.0) ->
                 target_field="c_A",
                 domain_or_interface="CatalyticInterface",
                 side="plus",
-                expr="k_ads * c_A * (1 - theta) - k_des * theta",
+                # A boundary flux is a *molar* flux [mol/(m^2*s)]: the surface
+                # rate [1/s] must be multiplied by the site density gamma_max.
+                expr="Gamma_max * (k_ads * c_A * (1 - theta) - k_des * theta)",
                 unit="mol/(m^2*s)",
             )
         ],
@@ -236,6 +240,9 @@ def _two_domain_spec(reverse: bool = False, surface_diffusivity: float = 0.0) ->
                 unit="K",
             ),
         ],
+        characteristic_scales=CharacteristicScales(
+            L_x=L_X, L_y=L_SUBSTRATE + L_FILM, area=L_X * (L_SUBSTRATE + L_FILM)
+        ),
         t_end=0.05,
         dt=0.01,
     )
@@ -257,12 +264,12 @@ def _one_d_point_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="k_ads", value=1.0e-4, unit="m^3/(mol*s)"),
             ParameterDecl(name="k_des", value=1.0e-3, unit="1/s"),
-            ParameterDecl(name="Gamma_max", value=1.0e-9, unit="mol/m^2"),
+            ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2"),
             ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
         ],
         subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
@@ -284,7 +291,7 @@ def _one_d_point_spec() -> ProjectSpec:
                 name="theta",
                 interface="Right",
                 representation="coverage",
-                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-9, unit="mol/m^2"),
+                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2"),
                 surface_diffusivity=0.0,
                 initial_value=0.0,
                 element_degree=1,
@@ -296,12 +303,15 @@ def _one_d_point_spec() -> ProjectSpec:
                 target_field="c_A",
                 domain_or_interface="Right",
                 side="plus",
-                expr="k_ads * c_A * (1 - theta) - k_des * theta",
+                # Molar uptake flux: gamma_max * (dimensionless Langmuir rate).
+                expr="Gamma_max * (k_ads * c_A * (1 - theta) - k_des * theta)",
                 unit="mol/(m^2*s)",
             )
         ],
-        t_end=1.0e-2,
-        dt=1.0e-3,
+        # Langmuir relaxation time is 1/(k_ads*c + k_des) ~ 9.1e2 s, so the
+        # transient needs ~20 relaxation times to reach equilibrium.
+        t_end=2.0e4,
+        dt=2.0e2,
     )
 
 
@@ -318,7 +328,7 @@ def _stiff_closed_slab_spec(*, is_steady: bool, t_end: float, dt: float) -> Proj
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="k_r", value=1.0e4, unit="m^3/(mol*s)"),
@@ -359,7 +369,7 @@ def _out_of_bounds_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="Gamma_max", value=1.0e-7, unit="mol/m^2"),
@@ -419,7 +429,7 @@ def _steady_diffusion_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
@@ -469,7 +479,7 @@ def _competitive_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="k1a", value=2.0e-4, unit="m^3/(mol*s)"),
@@ -548,7 +558,7 @@ def _two_point_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
@@ -626,7 +636,7 @@ def _recovering_bounds_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=1,
         coordinate_system="planar",
-        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
         parameters=[
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
@@ -658,7 +668,7 @@ def _box3d_spec() -> ProjectSpec:
         domain="sensor_rd",
         dimension=3,
         coordinate_system="cartesian",
-        characteristic_scales=CharacteristicScales(area=L_X * L_Y),
+        characteristic_scales=CharacteristicScales(L_x=L_X, L_y=L_Y, L_z=L_Z, area=L_X * L_Y),
         parameters=[
             ParameterDecl(name="T_left", value=300.0, unit="K"),
             ParameterDecl(name="T_right", value=330.0, unit="K"),
@@ -1067,7 +1077,10 @@ def test_1d_point_surface_species_conservation(tmp_path):
     block = result.diagnostics["scalar_blocks"]["theta"]
     assert block["representation"] == "coverage"
     assert block["point_coord"] == pytest.approx(L_X)
-    assert block["final"] == pytest.approx(expected, rel=1.0e-4)
+    # The closed box slowly depletes the bulk (the surface inventory is
+    # ~1e-6*theta*area), so the analytic target - which assumes a fixed c - is
+    # exact to ~2e-4; the residual-based solver stops just short of it.
+    assert block["final"] == pytest.approx(expected, rel=1.0e-3)
     assert 0.0 < block["final"] < 1.0
 
     # The 0D point species and the bulk must conserve their combined inventory.
@@ -1077,7 +1090,7 @@ def test_1d_point_surface_species_conservation(tmp_path):
     assert "surface_theta_inventory" in terms
     # Point-bound inventory must be gamma_max * theta * area, not a facet integral.
     assert terms["surface_theta_inventory"] == pytest.approx(
-        1.0e-9 * block["final"] * 1.0e-6, rel=1.0e-6
+        1.0e-6 * block["final"] * 1.0e-6, rel=1.0e-6
     )
 
     # The saved scalar trace must match the reported final coverage.
@@ -1400,3 +1413,578 @@ def test_adapter_protocol_registry_and_spec_validation(tmp_path):
     assert any(
         issue.code == "adapter_domain" for issue in adapter.validate_spec(bad_domain)
     )
+
+
+# ---------------------------------------------------------------------------
+# Fix round: SI parameter conversion, gamma_max units, mesh-resolved points
+# ---------------------------------------------------------------------------
+
+
+def _si_conversion_spec(*, declared_mm: bool) -> ProjectSpec:
+    """1D steady sorption model with a configurable unit system.
+
+    ``declared_mm`` declares ``D_A = 1 mm^2/s`` and ``gamma_max = 1 umol/m^2``
+    (with ``gamma_max`` present *only* on the ``SurfaceFieldSpec``); otherwise
+    the same physics is declared explicitly in SI.  The two specs must solve to
+    exactly the same numbers.
+    """
+    d_a = ParameterDecl(name="D_A", value=1.0, unit="mm^2/s") if declared_mm else ParameterDecl(
+        name="D_A", value=1.0e-6, unit="m^2/s"
+    )
+    if declared_mm:
+        gamma_decl = ParameterDecl(name="Gamma_max", value=1.0, unit="umol/m^2")
+    else:
+        gamma_decl = ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2")
+    return ProjectSpec(
+        name="si-conversion",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
+        parameters=[
+            d_a,
+            ParameterDecl(name="k_ads", value=1.0e-4, unit="m^3/(mol*s)"),
+            ParameterDecl(name="k_des", value=1.0e-3, unit="1/s"),
+            ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
+        ],
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        boundaries=[
+            _plane("Left", "x", "min", tol=1e-12),
+            BoundarySpec(
+                name="Right",
+                predicate={"type": "plane", "axis": "x", "position": "max", "tol": 1e-9},
+            ),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Slab"],
+                diffusivity="D_A",
+                initial_value="c_bulk",
+                element_degree=1,
+            )
+        ],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta",
+                interface="Right",
+                representation="coverage",
+                # gamma_max is declared ONLY here, never in spec.parameters.
+                gamma_max=gamma_decl,
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            )
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="boundary_flux",
+                target_field="c_A",
+                domain_or_interface="Right",
+                side="plus",
+                expr="Gamma_max * (k_ads * c_A * (1 - theta) - k_des * theta)",
+                unit="mol/(m^2*s)",
+            )
+        ],
+        bcs=[BCSpec(field="c_A", boundary="Left", kind="dirichlet", expr="c_bulk")],
+        observables=[
+            ObservableSpec(
+                name="theta_point",
+                kind="expression",
+                field="theta",
+                region="Right",
+                unit="1",
+            ),
+            ObservableSpec(
+                name="c_A_avg",
+                kind="volume_average",
+                field="c_A",
+                region="Slab",
+                unit="mol/m^3",
+            ),
+        ],
+        is_steady=True,
+    )
+
+
+def test_declared_units_are_converted_to_si_and_nested_gamma_max_is_collected(
+    tmp_path,
+):
+    """A ``1 mm^2/s`` diffusivity must be solved as ``1e-6 m^2/s``.
+
+    ``gamma_max`` lives only on the ``SurfaceFieldSpec``, so the solver context
+    has to collect it too (otherwise the generated form raises ``KeyError``).
+    """
+    from physim_mcp.symbolic.pint_checker import validate_spec
+
+    declared = _si_conversion_spec(declared_mm=True)
+    explicit = _si_conversion_spec(declared_mm=False)
+
+    ok, issues, si = validate_spec(declared)
+    assert ok, issues
+    assert si["D_A"] == pytest.approx(1.0e-6)
+    assert si["Gamma_max"] == pytest.approx(1.0e-6)
+    assert "Gamma_max" not in {parameter.name for parameter in declared.parameters}
+
+    mesh = _build_mesh(tmp_path, declared, _one_d_geometry())
+    converted = _run(declared, mesh, tmp_path / "converted")
+    reference = _run(explicit, mesh, tmp_path / "explicit")
+    assert converted.converged is True and reference.converged is True
+    _assert_close(_comparable(reference), _comparable(converted), rtol=1.0e-9)
+    assert converted.diagnostics["scalar_blocks"]["theta"]["gamma_max"] == pytest.approx(
+        1.0e-6
+    )
+
+
+def _pure_surface_diffusion_spec(gamma_max: float) -> ProjectSpec:
+    """Coverage species diffusing + reacting on an interface, no bulk uptake."""
+    return ProjectSpec(
+        name="surface-diffusion-gamma",
+        domain="sensor_rd",
+        dimension=2,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(
+            L_x=L_X, L_y=L_SUBSTRATE + L_FILM, area=L_X * (L_SUBSTRATE + L_FILM)
+        ),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="D_s", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="k_src", value=1.0, unit="1/s"),
+            ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
+        ],
+        subdomains=[
+            SubdomainSpec(name="Substrate", physical_tag=1),
+            SubdomainSpec(name="SensingFilm", physical_tag=2),
+        ],
+        boundaries=[
+            _plane("Bottom", "y", "min", bodies=["Substrate"]),
+            _plane("Top", "y", "max", bodies=["SensingFilm"]),
+        ],
+        interfaces=[
+            InterfaceSideSpec(
+                name="CatalyticInterface",
+                plus_domain="SensingFilm",
+                minus_domain="Substrate",
+                species_sides={"c_A": "plus"},
+                coupling="one_sided_exchange",
+                physical_tag=10,
+            )
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["SensingFilm"],
+                diffusivity="D_A",
+                initial_value="c_bulk",
+                element_degree=1,
+            )
+        ],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta",
+                interface="CatalyticInterface",
+                representation="coverage",
+                gamma_max=ParameterDecl(
+                    name="Gamma_max", value=gamma_max, unit="mol/m^2"
+                ),
+                surface_diffusivity="D_s",
+                initial_value=0.0,
+                element_degree=1,
+            )
+        ],
+        rate_laws=[
+            # No boundary_flux at all: the bulk never feeds the surface.
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta",
+                domain_or_interface="CatalyticInterface",
+                expr="k_src",
+                unit="1/s",
+            )
+        ],
+        default_zero_flux=True,
+        t_end=0.05,
+        dt=0.01,
+    )
+
+
+def test_gamma_max_scales_the_surface_residual_but_not_coverage(tmp_path):
+    """``Gamma`` multiplies every surface term, so ``theta(Gamma, t)`` is invariant.
+
+    With ``D_s > 0`` and no bulk uptake the surface residual is
+    ``Gamma*(dtheta/dt - D_s*Delta theta - S)``; scaling ``Gamma`` by 10 must
+    leave the solved coverage profile unchanged (before the fix the diffusion
+    term was unscaled and the profile moved).
+    """
+    gamma = 1.0e-5
+    low_spec = _pure_surface_diffusion_spec(gamma)
+    high_spec = _pure_surface_diffusion_spec(10.0 * gamma)
+    mesh = _build_mesh(tmp_path, low_spec, _two_domain_geometry())
+
+    low = _run(low_spec, mesh, tmp_path / "gamma_low")
+    high = _run(high_spec, mesh, tmp_path / "gamma_high")
+    assert low.converged is True and high.converged is True
+    assert low.diagnostics["solver_path"] in {"snes_multi_term", "snes_scalar"}
+
+    def surface_theta(result, run_dir: Path) -> np.ndarray:
+        manifest = json.loads(
+            (run_dir / "fields" / "fields_manifest.json").read_text()
+        )
+        entry = next(
+            item
+            for item in manifest["meshes"]
+            if item["kind"] == "surface" and item["region"] == "CatalyticInterface"
+        )
+        arrays = np.load(run_dir / entry["npz"])
+        return arrays["values__theta"][-1]
+
+    low_theta = surface_theta(low, tmp_path / "gamma_low")
+    high_theta = surface_theta(high, tmp_path / "gamma_high")
+    assert low_theta.shape == high_theta.shape
+    assert np.abs(low_theta).max() > 0.0
+    np.testing.assert_allclose(high_theta, low_theta, rtol=1.0e-7, atol=1.0e-12)
+    # ... and the field statistics agree too.
+    _assert_close(_comparable(low), _comparable(high), rtol=1.0e-7)
+
+
+def _one_d_interface_spec() -> ProjectSpec:
+    """1D slab with a point species at ``position: max`` and one at the interface.
+
+    Neither ``BoundarySpec.predicate`` carries a non-standard ``point`` hint:
+    the coordinates come from the mesh's own 0D facet tags.
+    """
+    return ProjectSpec(
+        name="1d-mesh-points",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
+            ParameterDecl(name="S", value=2.0e-3, unit="mol/(m^3*s)"),
+            ParameterDecl(name="k_a", value=2.0e-4, unit="m^3/(mol*s)"),
+            ParameterDecl(name="k_d", value=1.0e-3, unit="1/s"),
+            ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2"),
+        ],
+        subdomains=[
+            SubdomainSpec(name="Left", physical_tag=1),
+            SubdomainSpec(name="Right", physical_tag=2),
+        ],
+        boundaries=[
+            _plane("LeftEnd", "x", "min", tol=1e-12),
+            BoundarySpec(
+                name="RightEnd",
+                predicate={"type": "plane", "axis": "x", "position": "max", "tol": 1e-9},
+            ),
+        ],
+        interfaces=[
+            InterfaceSideSpec(
+                name="mid",
+                plus_domain="Right",
+                minus_domain="Left",
+                species_sides={"c_A": "plus"},
+                physical_tag=10,
+            )
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Left", "Right"],
+                diffusivity="D_A",
+                initial_value="c_left",
+                element_degree=1,
+            )
+        ],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta_right",
+                interface="RightEnd",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+            SurfaceFieldSpec(
+                name="theta_mid",
+                interface="mid",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-6, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_right",
+                domain_or_interface="RightEnd",
+                expr="k_a * c_A * (1 - theta_right) - k_d * theta_right",
+                unit="1/s",
+            ),
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_mid",
+                domain_or_interface="mid",
+                expr="k_a * c_A * (1 - theta_mid) - k_d * theta_mid",
+                unit="1/s",
+            ),
+            RateLawSpec(
+                kind="bulk_source",
+                target_field="c_A",
+                domain_or_interface="Left",
+                expr="-S",
+                unit="mol/(m^3*s)",
+            ),
+            RateLawSpec(
+                kind="bulk_source",
+                target_field="c_A",
+                domain_or_interface="Right",
+                expr="-S",
+                unit="mol/(m^3*s)",
+            ),
+        ],
+        bcs=[BCSpec(field="c_A", boundary="LeftEnd", kind="dirichlet", expr="c_left")],
+        is_steady=True,
+    )
+
+
+def test_1d_point_coordinates_are_resolved_from_the_mesh(tmp_path):
+    """``position: max`` and an internal interface resolve to the exact mesh points.
+
+    The steady profile of the closed slab is ``c(x) = c_left + S/(2D)(x^2-2Lx)``,
+    and each point species settles at the Langmuir value ``K c(x)/(1+K c(x))``
+    evaluated at its own x.  Using the wrong coordinate (or the spec default 0)
+    would give both species the same coverage.
+    """
+    spec = _one_d_interface_spec()
+    from physim_mcp.symbolic.pint_checker import validate_spec
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+    geometry = {
+        "dimension": 1,
+        "coordinate_system": "cartesian",
+        "cross_section_area_m2": 1.0e-6,
+        "regions": [
+            {"name": "Left", "x0": 0.0, "x1": L_X / 2.0},
+            {"name": "Right", "x0": L_X / 2.0, "x1": L_X},
+        ],
+    }
+    mesh = _build_mesh(tmp_path, spec, geometry)
+    result = _run(spec, mesh, tmp_path / "run")
+    assert result.converged is True
+    blocks = result.diagnostics["scalar_blocks"]
+    assert blocks["theta_right"]["point_coord"] == pytest.approx(L_X)
+    assert blocks["theta_mid"]["point_coord"] == pytest.approx(L_X / 2.0)
+
+    d_a, c_left, source = 1.0e-9, 2.0, 2.0e-3
+    k_a, k_d = 2.0e-4, 1.0e-3
+
+    def analytic(x: float) -> float:
+        c = c_left + source / (2.0 * d_a) * (x * x - 2.0 * L_X * x)
+        return k_a * c / (k_a * c + k_d)
+
+    assert blocks["theta_right"]["final"] == pytest.approx(analytic(L_X), rel=1.0e-6)
+    assert blocks["theta_mid"]["final"] == pytest.approx(analytic(L_X / 2.0), rel=1.0e-6)
+    assert abs(
+        blocks["theta_right"]["final"] - blocks["theta_mid"]["final"]
+    ) > 1.0e-3
+
+
+def test_observable_scaling_area_scale_is_consumed_by_the_solver(tmp_path):
+    """The analyzer's ``observable_scaling["area_scale"]`` patch drives 1D physics."""
+    spec = _steady_diffusion_spec()
+    spec.characteristic_scales = CharacteristicScales(L_x=L_X)
+    spec.observable_scaling = {"area_scale": 4.0e-6, "area_scale_units": "m^2"}
+    assert spec.characteristic_scales.area is None
+    mesh = _build_mesh(tmp_path, spec, _one_d_geometry())
+    result = _run(spec, mesh, tmp_path / "run")
+    assert result.diagnostics["geometry"]["area_scale"] == pytest.approx(4.0e-6)
+    # The Dirichlet value (c_left = 2) fills the closed slab: inventory = c*L*A.
+    inventory = result.diagnostics["conservation_terms"]["bulk_c_A_inventory"]
+    assert inventory == pytest.approx(2.0 * L_X * 4.0e-6, rel=1.0e-6)
+
+
+def _parameter_bc_spec() -> ProjectSpec:
+    """Two-layer 2D model with a parameter-driven, spatially varying submesh BC."""
+    return ProjectSpec(
+        name="submesh-bc",
+        domain="sensor_rd",
+        dimension=2,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(
+            L_x=L_X, L_y=L_SUBSTRATE + L_FILM, area=L_X * (L_SUBSTRATE + L_FILM)
+        ),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
+            ParameterDecl(name="x_ref", value=L_X, unit="m"),
+        ],
+        subdomains=[
+            SubdomainSpec(name="Substrate", physical_tag=1),
+            SubdomainSpec(name="SensingFilm", physical_tag=2),
+        ],
+        boundaries=[
+            _plane("Bottom", "y", "min", bodies=["Substrate"]),
+            _plane("Top", "y", "max", bodies=["SensingFilm"]),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["SensingFilm"],
+                diffusivity="D_A",
+                initial_value=0.0,
+                element_degree=2,
+            )
+        ],
+        bcs=[
+            BCSpec(
+                field="c_A",
+                boundary="Top",
+                kind="dirichlet",
+                # parameter * space: c_bulk in [2, 3] across the top boundary
+                expr="c_bulk * (2 + x / x_ref)",
+            )
+        ],
+        observables=[
+            ObservableSpec(
+                name="c_top",
+                kind="surface_average",
+                field="c_A",
+                region="Top",
+                unit="mol/m^3",
+            )
+        ],
+        default_zero_flux=True,
+        is_steady=True,
+    )
+
+
+def test_parameter_driven_spatially_varying_dirichlet_bc_on_a_submesh(tmp_path):
+    """A codim-0 submesh BC may be a parameter/coordinate expression.
+
+    The imposed value is ``c_bulk*(2 + x/L)``, whose boundary average is
+    ``2.5*c_bulk``; halving ``c_bulk`` must halve it (the Constant stays live).
+    """
+    spec = _parameter_bc_spec()
+    from physim_mcp.symbolic.pint_checker import validate_spec
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+    mesh = _build_mesh(tmp_path, spec, _two_domain_geometry())
+    result = _run(spec, mesh, tmp_path / "run")
+    assert result.converged is True
+    # The top boundary spans x in [0, L] and y = L_substrate + L_film.
+    expected = 2.5 * 1.0
+    assert result.metrics["observable_c_top"] == pytest.approx(expected, rel=1.0e-3)
+
+    halved = _parameter_bc_spec()
+    for parameter in halved.parameters:
+        if parameter.name == "c_bulk":
+            parameter.value = 0.5
+    half = _run(halved, mesh, tmp_path / "run_half")
+    assert half.metrics["observable_c_top"] == pytest.approx(
+        2.5 * 0.5, rel=1.0e-3
+    )
+    assert half.metrics["observable_c_top"] == pytest.approx(
+        0.5 * result.metrics["observable_c_top"], rel=1.0e-3
+    )
+
+
+def _natural_bc_spec() -> ProjectSpec:
+    """Steady 1D slab: Dirichlet inflow at x=0, declared Neumann flux at x=L."""
+    return ProjectSpec(
+        name="natural-bc-balance",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(L_x=L_X, area=1.0e-6),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
+            ParameterDecl(name="J_out", value=1.0e-6, unit="mol/(m^2*s)"),
+        ],
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        boundaries=[
+            _plane("Left", "x", "min", tol=1e-12),
+            _plane("Right", "x", "max", tol=1e-12),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Slab"],
+                diffusivity="D_A",
+                initial_value="c_left",
+                element_degree=1,
+            )
+        ],
+        bcs=[
+            BCSpec(field="c_A", boundary="Left", kind="dirichlet", expr="c_left"),
+            BCSpec(field="c_A", boundary="Right", kind="neumann", expr="J_out"),
+        ],
+        default_zero_flux=True,
+        is_steady=True,
+    )
+
+
+def test_conservation_includes_declared_bc_fluxes_and_the_dirichlet_reaction(
+    tmp_path,
+):
+    """Natural BC fluxes and the essential-BC reaction flux close the mass balance.
+
+    Steady state with a Dirichlet inflow and a declared outward flux must give
+    ``sum(flux) == 0``: the discrete Dirichlet reaction flux is exactly minus the
+    Neumann flux, and the reported balance error is at round-off.
+    """
+    spec = _natural_bc_spec()
+    from physim_mcp.symbolic.pint_checker import validate_spec
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+    mesh = _build_mesh(tmp_path, spec, _one_d_geometry())
+    result = _run(spec, mesh, tmp_path / "run")
+    assert result.converged is True
+    terms = result.diagnostics["conservation_terms"]
+    area = 1.0e-6
+    assert terms["bulk_c_A_flux_bc1"] == pytest.approx(1.0e-6 * area, rel=1.0e-6)
+    assert terms["bulk_c_A_flux_dirichlet"] == pytest.approx(-1.0e-6 * area, rel=1.0e-6)
+    assert result.diagnostics["conservation_has_dirichlet_bc"] == {"c_A": True}
+    # Every flux leaving through the natural BC enters through the essential one.
+    assert (
+        terms["bulk_c_A_flux_bc1"] + terms["bulk_c_A_flux_dirichlet"]
+    ) == pytest.approx(0.0, abs=1.0e-18)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _two_domain_spec,
+        _one_d_point_spec,
+        _steady_diffusion_spec,
+        _competitive_spec,
+        _two_point_spec,
+        _recovering_bounds_spec,
+        _out_of_bounds_spec,
+        _box3d_spec,
+        _one_d_interface_spec,
+        _si_conversion_spec,
+        _pure_surface_diffusion_spec,
+        _parameter_bc_spec,
+        _natural_bc_spec,
+    ],
+)
+def test_solver_fixtures_pass_spec_validation(factory):
+    """Every positive solver fixture must be a valid ``ProjectSpec``."""
+    from physim_mcp.symbolic.pint_checker import validate_spec
+
+    if factory is _si_conversion_spec:
+        spec = factory(declared_mm=True)
+    elif factory is _pure_surface_diffusion_spec:
+        spec = factory(1.0e-5)
+    else:
+        spec = factory()
+    ok, issues, _ = validate_spec(spec)
+    assert ok, [issue.message for issue in issues]

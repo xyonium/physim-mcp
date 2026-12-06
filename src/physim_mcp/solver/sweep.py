@@ -323,6 +323,16 @@ class SweepRunner:
                 "a parametric geometry sweep needs the baseline Gate-B MeshArtifact so "
                 "every regenerated mesh can be checked against its tag envelope"
             )
+        # The top-level sweep record always describes the *approved baseline*
+        # project.  Without this a sweep whose first grid point changes a
+        # parameter (or rebuilds the geometry) would look stale to the
+        # visualization hash gate, which compares against project.json.
+        self.baseline_hashes = {
+            "spec_hash": _canonical_spec_hash(self.spec),
+            "weak_form_hash": _weak_form_hash(self.spec, symbolic),
+            "geometry_hash": str(getattr(geometry, "geometry_hash", "") or ""),
+            "mesh_hash": str(getattr(mesh, "mesh_hash", "") or ""),
+        }
         self.runs_root = self.project_dir / "runs"
         self.run_dir = self.runs_root / self.run_id
         self.metrics_path = self.run_dir / "metrics.json"
@@ -865,6 +875,10 @@ class SweepRunner:
             run_id=self.run_id,
             project_id=self.project_id,
             status=status,
+            spec_hash=self.baseline_hashes["spec_hash"],
+            weak_form_hash=self.baseline_hashes["weak_form_hash"],
+            geometry_hash=self.baseline_hashes["geometry_hash"],
+            mesh_hash=self.baseline_hashes["mesh_hash"],
             converged=status in {RunStatus.COMPLETED, RunStatus.PARTIAL},
             mode="sweep",
             kpis=mean_kpis,
@@ -1095,6 +1109,10 @@ class SweepRunner:
             adapter=getattr(self.adapter, "name", "fenicsx_sensor"),
             status=status,
             mode="sweep",
+            spec_hash=self.baseline_hashes["spec_hash"],
+            weak_form_hash=self.baseline_hashes["weak_form_hash"],
+            geometry_hash=self.baseline_hashes["geometry_hash"],
+            mesh_hash=self.baseline_hashes["mesh_hash"],
             updated_at=utcnow(),
             finished_at=utcnow() if finished else None,
             run_dir=self.run_dir,
@@ -1188,6 +1206,27 @@ def _default_adapter(solver_options: Mapping[str, Any] | None = None) -> Any:
     from physim_mcp.solver.fenicsx_sensor import FenicsxMixedDomainSensorAdapter
 
     return FenicsxMixedDomainSensorAdapter(solver_options=dict(solver_options or {}))
+
+
+def _canonical_spec_hash(spec: ProjectSpec) -> str:
+    """``hash_canonical(spec)`` - the same identity ``project.json`` records."""
+    from physim_mcp.schemas.expr import hash_canonical
+
+    return hash_canonical(spec)
+
+
+def _weak_form_hash(spec: ProjectSpec, symbolic: Any | None) -> str:
+    """The approved weak-form digest (from the symbolic artifact or a rebuild)."""
+    recorded = str(getattr(symbolic, "weak_form_hash", "") or "")
+    if recorded:
+        return recorded
+    try:
+        from physim_mcp.symbolic.ufl_codegen import generate_weak_form_source
+
+        _source, digest = generate_weak_form_source(spec)
+        return str(digest)
+    except Exception:  # pragma: no cover - diagnostics only
+        return ""
 
 
 def _new_run_id() -> str:

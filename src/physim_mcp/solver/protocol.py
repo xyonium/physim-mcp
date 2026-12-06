@@ -170,6 +170,12 @@ class FormContext:
     cell_tag_ids: dict[str, int] = field(default_factory=dict)
     facet_tag_ids: dict[str, int] = field(default_factory=dict)
     submesh_params: dict[tuple[str, str], Any] = field(default_factory=dict)
+    #: ``(function, expression)`` pairs for Dirichlet values interpolated from a
+    #: parametric/spatial expression.  The adapter re-interpolates them whenever
+    #: a parameter, the time ``t`` or a sweep point changes, so a BC such as
+    #: ``"c_bulk * (1 + x)"`` tracks the live constants instead of freezing the
+    #: value captured at ``build_forms`` time.
+    dirichlet_updates: list[Any] = field(default_factory=list)
 
     def set_param(self, name: str, value: Any) -> None:
         """Update a live parameter on the parent mesh and its submesh copies.
@@ -283,6 +289,12 @@ class FormBundle:
     observables: dict[str, Any] = field(default_factory=dict)
     conservation_terms: dict[str, Any] | None = None
     custom_unverified: bool = False
+    #: Plain-data notes the adapter copies into ``SimulationResult.diagnostics``.
+    #: The generated module records e.g.
+    #: ``{"conservation_has_dirichlet_bc": {"c_A": True}}`` so an open
+    #: (Dirichlet-driven) system is explicit about needing the discrete boundary
+    #: reaction flux for an exact mass balance.
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.unknowns = list(self.unknowns)
@@ -291,6 +303,7 @@ class FormBundle:
         self.entity_maps = list(self.entity_maps)
         self.scalar_ode_blocks = list(self.scalar_ode_blocks)
         self.observables = dict(self.observables)
+        self.diagnostics = dict(self.diagnostics)
         if self.conservation_terms is not None:
             self.conservation_terms = dict(self.conservation_terms)
 

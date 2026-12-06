@@ -17,6 +17,12 @@ Gate A runs four checks before the source is allowed to replace the generated
    invoked, catching missing field keys and UFL shape/domain mismatch errors
    before a solve is ever launched.
 
+Check 4 executes user Python, so it is the *trust boundary* of spec §3: the MCP
+``weak_form_override`` tool runs checks 1-3 only (``run_dry_run=False``), and
+check 4 runs inside ``confirm_gate_a`` - after the user approved the equations,
+and before Gate A is locked.  A form that does not compile therefore rejects the
+confirmation instead of running later against a real mesh.
+
 Structural problems (syntax / missing entry point) raise :class:`ValueError`;
 content problems are reported as :class:`~physim_mcp.schemas.spec.ValidationIssue`
 values so the MCP layer can surface them at Gate A.  A source with any error
@@ -36,7 +42,7 @@ from typing import Any
 from physim_mcp.schemas.spec import ProjectSpec, ValidationIssue
 from physim_mcp.solver.protocol import FormBundle, FormContext
 
-__all__ = ["validate_and_save_override"]
+__all__ = ["validate_and_save_override", "validate_override_source"]
 
 #: Modules an override must never import (directly or as a submodule).
 DENIED_IMPORTS: frozenset[str] = frozenset(
@@ -192,6 +198,28 @@ def _check_calls(tree: ast.AST) -> list[ValidationIssue]:
     return issues
 
 
+def _check_return_structure(tree: ast.Module, function: ast.FunctionDef) -> list[ValidationIssue]:
+    """Static (no-execution) check that the entry point actually returns a bundle.
+
+    The real structural proof is the synthetic dry run, but that must not run
+    inside the MCP server before Gate A.  A function with no ``return``
+    statement can never satisfy ``FormBundle``, so reject it statically and let
+    the post-approval dry run catch the rest.
+    """
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+    if not returns:
+        return [
+            _issue(
+                "error",
+                _CODE_SIGNATURE,
+                "weak_form_override's build_forms(ctx) never returns a FormBundle",
+                path=f"line {function.lineno}",
+                suggestion="End build_forms with 'return FormBundle(...)'.",
+            )
+        ]
+    return []
+
+
 def _find_entry_point(tree: ast.Module) -> ast.FunctionDef:
     functions = [
         node
@@ -287,14 +315,28 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
         if spec.thermal.enabled:
             field_names.append("T")
         field_names.extend(surface_names)
-        parameter_values = {parameter.name: float(parameter.value) for parameter in spec.parameters}
+        # The Gate-A dry run must see exactly the constants the solver builds:
+        # canonical SI values (``1 mm^2/s`` -> ``1e-6 m^2/s``), every
+        # ``SurfaceFieldSpec.gamma_max`` (which may not be duplicated in
+        # ``spec.parameters``) and the live ``T_operating`` scalar.
+        from physim_mcp.symbolic.pint_checker import collect_si_parameters
+
+        si_values = collect_si_parameters(spec)
+        constant_names = {parameter.name for parameter in spec.parameters}
+        constant_names.update(
+            field.gamma_max.name
+            for field in spec.surface_fields
+            if field.gamma_max is not None
+        )
+        constant_names.add("T_operating")
+        parameter_values = {
+            name: float(si_values[name])
+            for name in sorted(constant_names)
+            if name in si_values
+        }
         # ``t``/``time`` are implicit model symbols; surface forms resolve them
         # through ctx.params (and per-submesh copies).
         parameter_values.setdefault("t", 0.0)
-        for surface_field in spec.surface_fields:
-            gamma_max = surface_field.gamma_max
-            if gamma_max is not None:
-                parameter_values.setdefault(gamma_max.name, float(gamma_max.value))
         coordinate_system = spec.coordinate_system or "cartesian"
         params = {
             name: fem.Constant(mesh, np.float64(value))
@@ -659,11 +701,51 @@ def _write_atomically(target_path: Path, source: str) -> None:
             temporary.unlink()
 
 
+def _static_override_issues(
+    source: str, target_path: Path
+) -> tuple[list[ValidationIssue], ast.Module, ast.FunctionDef]:
+    """Syntax + import/call policy + entry-point signature (never executes)."""
+    try:
+        tree = ast.parse(source, filename=str(target_path))
+    except SyntaxError as error:
+        raise ValueError(
+            f"weak_form_override has invalid Python syntax at line {error.lineno}: {error.msg}"
+        ) from error
+    function = _find_entry_point(tree)
+    issues = _check_imports(tree)
+    issues.extend(_check_calls(tree))
+    issues.extend(_check_return_structure(tree, function))
+    return issues, tree, function
+
+
+def validate_override_source(
+    source: str,
+    target_path: Path,
+    *,
+    spec: ProjectSpec | None = None,
+) -> tuple[list[ValidationIssue], FormBundle | None]:
+    """Static validation plus the synthetic-mesh dry run, *without writing*.
+
+    Gate A calls this after the user approves the equations: executing the
+    candidate override (and compiling its UFL forms) is exactly the point where
+    Python code is allowed to run, so a form that does not compile is rejected
+    before Gate A is locked.  The MCP ``weak_form_override`` tool must *not*
+    call this - it runs the static checks only.
+    """
+    issues, _tree, _function = _static_override_issues(source, target_path)
+    if any(issue.severity == "error" for issue in issues):
+        return issues, None
+    dry_run_issues, bundle = _dry_run(source, target_path, spec)
+    issues.extend(dry_run_issues)
+    return issues, bundle
+
+
 def validate_and_save_override(
     source: str,
     target_path: Path,
     *,
     spec: ProjectSpec | None = None,
+    run_dry_run: bool = True,
 ) -> tuple[str, list[ValidationIssue]]:
     """Validate ``source`` and, when clean, atomically write it to ``target_path``.
 
@@ -675,20 +757,13 @@ def validate_and_save_override(
         raise TypeError(f"weak_form_override source must be str, got {type(source).__name__}")
     target_path = Path(target_path)
 
-    try:
-        tree = ast.parse(source, filename=str(target_path))
-    except SyntaxError as error:
-        raise ValueError(
-            f"weak_form_override has invalid Python syntax at line {error.lineno}: {error.msg}"
-        ) from error
+    issues, _tree, _function = _static_override_issues(source, target_path)
 
-    _find_entry_point(tree)
-
-    issues = _check_imports(tree)
-    issues.extend(_check_calls(tree))
-
+    # ``run_dry_run=False`` is the pre-Gate-A submission path: the MCP server
+    # must never execute user Python before the user approved the equations
+    # (spec §3).  Gate A itself runs the dry run after approval.
     bundle: FormBundle | None = None
-    if not any(issue.severity == "error" for issue in issues):
+    if run_dry_run and not any(issue.severity == "error" for issue in issues):
         dry_run_issues, bundle = _dry_run(source, target_path, spec)
         issues.extend(dry_run_issues)
 

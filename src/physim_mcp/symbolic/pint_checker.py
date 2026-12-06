@@ -59,8 +59,13 @@ __all__ = [
     "OFFSET_TEMPERATURE_UNITS",
     "PINT",
     "PintChecker",
+    "collect_si_parameters",
+    "parameter_value_to_si",
     "validate_spec",
 ]
+
+#: Parameter names that override the operating-point temperature when present.
+TEMPERATURE_PARAMETER_NAMES: tuple[str, ...] = ("T_operating", "T0", "temperature")
 
 #: One shared registry keeps parsing fast and unit objects comparable.
 PINT = pint.UnitRegistry()
@@ -327,6 +332,7 @@ class PintChecker:
     def check(self) -> tuple[bool, list[ValidationIssue], dict[str, float]]:
         """Return ``(valid, issues, si_params)`` for the configured spec."""
         self.issues = list(self._base_issues)
+        self._check_completeness()
         self._check_declared_units()
         self._check_structure()
         self._check_bulk_fields()
@@ -340,6 +346,49 @@ class PintChecker:
         si_params = self._build_si_params()
         valid = not any(issue.severity == "error" for issue in self.issues)
         return valid, self.issues, si_params
+
+    # -- structural completeness -----------------------------------------------
+
+    def _check_completeness(self) -> None:
+        """Reject an empty or structurally incomplete spec before analysis.
+
+        ``spec_validate`` is the first tool a caller runs; returning ``valid``
+        for a spec with no subdomain, no governable field or no characteristic
+        length would let an unusable draft through to symbolic analysis (where
+        the failure would be far less actionable).
+        """
+        if not self.spec.subdomains:
+            self._error(
+                "missing_subdomains",
+                "the spec declares no subdomains; at least one volumetric region is "
+                "required before symbolic analysis or meshing",
+                path="subdomains",
+                suggestion="Declare the modelled regions in spec.subdomains (with a "
+                "predicate or physical_tag for the mesher).",
+            )
+        if (
+            not self.spec.bulk_fields
+            and not self.spec.thermal.enabled
+            and not self.spec.surface_fields
+        ):
+            self._error(
+                "missing_fields",
+                "the spec declares no solvable governing field; add a bulk field, a "
+                "surface field, or enable thermal transport",
+                path="bulk_fields",
+                suggestion="Declare at least one bulk_fields entry (or enable thermal "
+                "and/or add a surface field).",
+            )
+        if self.spec.characteristic_scales.characteristic_length() is None:
+            self._error(
+                "missing_characteristic_length",
+                "the spec declares no positive characteristic length scale; pre-CAD "
+                "symbolic analysis needs at least one of L_x/L_y/L_z/thickness/"
+                "length/width/radius",
+                path="characteristic_scales",
+                suggestion="Set characteristic_scales.L_x (or the geometry length that "
+                "applies) so dimensionless numbers and timescales are well defined.",
+            )
 
     # -- declared units --------------------------------------------------------
 
@@ -1194,16 +1243,21 @@ class PintChecker:
         for index, observable in enumerate(self.spec.observables):
             path = f"observables[{index}]"
             if observable.field and observable.field not in known_fields:
-                self._warning(
+                # A silently substituted 1.0 in the generated observable would
+                # report a plausible-looking number for a field that does not
+                # exist, so an unknown reference is a hard error.
+                self._error(
                     "unknown_field",
-                    f"{path}: observable references undeclared field '{observable.field}'",
+                    f"{path}: observable references undeclared field '{observable.field}' "
+                    f"(known fields: {sorted(known_fields)})",
                     field=observable.field,
                     path=path,
                 )
             if observable.region and observable.region not in known_regions:
-                self._warning(
+                self._error(
                     "unknown_region",
-                    f"{path}: observable references undeclared region '{observable.region}'",
+                    f"{path}: observable references undeclared region '{observable.region}' "
+                    f"(known regions: {sorted(known_regions)})",
                     field=observable.field,
                     path=path,
                 )
@@ -1279,39 +1333,108 @@ class PintChecker:
     # -- canonical SI parameter view ------------------------------------------
 
     def _build_si_params(self) -> dict[str, float]:
-        si_params: dict[str, float] = {}
-        for parameter in self.spec.parameters:
-            si_params[parameter.name] = _si_value(parameter.value, parameter.unit)
-        for surface_field in self.spec.surface_fields:
-            gamma_max = surface_field.gamma_max
-            if gamma_max is not None and gamma_max.name not in si_params:
-                si_params[gamma_max.name] = _si_value(gamma_max.value, gamma_max.unit)
+        return collect_si_parameters(self.spec)
 
-        operating_point = self.spec.operating_point
-        si_params.setdefault("temperature", float(operating_point.temperature))
-        si_params.setdefault("time", float(operating_point.time))
-        t_end = self.spec.t_end if self.spec.t_end is not None else self.spec.characteristic_scales.time_end
-        if t_end is not None:
-            si_params.setdefault("t_end", float(t_end))
-        if self.spec.thermal.enabled:
-            thermal = self.spec.thermal
-            for name, expression, unit_text in (
-                ("rho", thermal.rho, thermal.rho_unit),
-                ("cp", thermal.cp, thermal.cp_unit),
-                ("k", thermal.k, thermal.k_unit),
-                ("q_ext", thermal.q_ext, _EXPECTED_HEAT_SOURCE),
-            ):
-                constant = _constant_value(expression)
-                if constant is not None:
-                    converted = _si_value(constant, unit_text)
-                    si_params.setdefault(name, converted)
-                    si_params.setdefault(f"thermal.{name}", converted)
-        for name, value in operating_point.values.items():
-            if name in si_params:
-                continue
-            unit = operating_point.units.get(name)
-            si_params[name] = _si_value(value, unit) if unit else float(value)
-        return si_params
+
+# ---------------------------------------------------------------------------
+# Shared canonical SI parameter view
+# ---------------------------------------------------------------------------
+def operating_temperature_kelvin(spec: ProjectSpec) -> float:
+    """The isothermal operating temperature in kelvin.
+
+    A declared parameter named ``T_operating``/``T0``/``temperature`` wins (it is
+    the value the user can sweep); otherwise ``operating_point.temperature`` is
+    converted from its declared unit (``operating_point.units["temperature"]``).
+    """
+    declared = {parameter.name: parameter for parameter in spec.parameters}
+    for name in TEMPERATURE_PARAMETER_NAMES:
+        parameter = declared.get(name)
+        if parameter is not None:
+            return float(_si_value(parameter.value, parameter.unit))
+    operating_point = spec.operating_point
+    unit = operating_point.units.get("temperature") or "K"
+    return float(_si_value(operating_point.temperature, unit))
+
+
+def collect_si_parameters(spec: ProjectSpec) -> dict[str, float]:
+    """Every model scalar converted to canonical SI base units.
+
+    The result is what the solver, the Gate-A dry run and the symbolic analyzer
+    must hand to generated UFL forms.  It covers:
+
+    * every declared ``spec.parameters`` entry,
+    * every distinct ``SurfaceFieldSpec.gamma_max`` (which may be declared only
+      on the surface field, never in ``spec.parameters``),
+    * the isothermal operating temperature as ``T_operating`` (and
+      ``temperature``),
+    * time/``t_end`` and the constant thermal properties.
+    """
+    si_params: dict[str, float] = {}
+    for parameter in spec.parameters:
+        si_params[parameter.name] = _si_value(parameter.value, parameter.unit)
+    for surface_field in spec.surface_fields:
+        gamma_max = surface_field.gamma_max
+        if gamma_max is not None and gamma_max.name not in si_params:
+            si_params[gamma_max.name] = _si_value(gamma_max.value, gamma_max.unit)
+
+    operating_point = spec.operating_point
+    temperature = operating_temperature_kelvin(spec)
+    si_params.setdefault("temperature", temperature)
+    # The generated forms always read the operating temperature from
+    # ctx.params["T_operating"] whenever thermal transport is not an active
+    # unknown, so it must always be present (and always be kelvin).
+    si_params["T_operating"] = temperature
+    si_params.setdefault("time", float(operating_point.time))
+    t_end = (
+        spec.t_end
+        if spec.t_end is not None
+        else spec.characteristic_scales.time_end
+    )
+    if t_end is not None:
+        si_params.setdefault("t_end", float(t_end))
+    if spec.thermal.enabled:
+        thermal = spec.thermal
+        for name, expression, unit_text in (
+            ("rho", thermal.rho, thermal.rho_unit),
+            ("cp", thermal.cp, thermal.cp_unit),
+            ("k", thermal.k, thermal.k_unit),
+            ("q_ext", thermal.q_ext, _EXPECTED_HEAT_SOURCE),
+        ):
+            constant = _constant_value(expression)
+            if constant is not None:
+                converted = _si_value(constant, unit_text)
+                si_params.setdefault(name, converted)
+                si_params.setdefault(f"thermal.{name}", converted)
+    for name, value in operating_point.values.items():
+        if name in si_params:
+            continue
+        unit = operating_point.units.get(name)
+        si_params[name] = _si_value(value, unit) if unit else float(value)
+    return si_params
+
+
+def parameter_value_to_si(spec: ProjectSpec, name: str, raw_value: float) -> float:
+    """Convert one declared parameter value from its declared unit to SI.
+
+    ``name`` may be a declared parameter, a surface ``gamma_max`` parameter, the
+    operating temperature (``T_operating``/``T0``/``temperature``) or a plain
+    operating-point scalar.  Unknown names are returned unchanged so callers can
+    also push geometry-only sweep values through the same helper.
+    """
+    for parameter in spec.parameters:
+        if parameter.name == name:
+            return float(_si_value(raw_value, parameter.unit))
+    for surface_field in spec.surface_fields:
+        gamma_max = surface_field.gamma_max
+        if gamma_max is not None and gamma_max.name == name:
+            return float(_si_value(raw_value, gamma_max.unit))
+    if name in TEMPERATURE_PARAMETER_NAMES or name in ("T", "temperature"):
+        unit = spec.operating_point.units.get("temperature") or "K"
+        return float(_si_value(raw_value, unit))
+    unit = spec.operating_point.units.get(name)
+    if unit:
+        return float(_si_value(raw_value, unit))
+    return float(raw_value)
 
 
 def validate_spec(spec: ProjectSpec) -> tuple[bool, list[ValidationIssue], dict[str, float]]:

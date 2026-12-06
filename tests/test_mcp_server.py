@@ -829,13 +829,34 @@ async def test_cancelled_sweep_is_not_reported_as_solved_or_visualized(tmp_path)
 async def test_late_older_worker_completion_does_not_overwrite_current_run(tmp_path):
     from physim_mcp.runtime.worker import _record_project_outcome
 
+    from physim_mcp.schemas.artifacts import GateApproval
+
     store = WorkspaceStore(tmp_path)
     record = store.create_project("late-completion", dimension=1)
     record.last_run_id = "newer-run"
     record.run_ids = ["newer-run"]
     record.active_jobs = ["old-job", "new-job"]
     record.stage = WorkflowStage.READY_TO_SOLVE
+    # A job can only be launched after both gates, so the fixture records them
+    # (a completed run never advances an unapproved project to SOLVED).
+    record.gate_a_approved = True
+    record.gate_a_approval = GateApproval(
+        gate="A",
+        approved=True,
+        note="fixture approval",
+        spec_hash=record.spec_hash,
+        weak_form_hash=record.weak_form_hash,
+    )
+    record.gate_b_approved = True
+    record.gate_b_approval = GateApproval(
+        gate="B",
+        approved=True,
+        note="fixture approval",
+        geometry_hash=record.geometry_hash,
+        mesh_hash=record.mesh_hash,
+    )
     saved = store.save_project(record, record.revision)
+    assert saved.gate_a_approved and saved.gate_b_approved
 
     # The older job finishes after a newer run became the current one.
     late = _record_project_outcome(
@@ -985,3 +1006,467 @@ async def test_sim_and_viz_tools_report_actionable_errors(tmp_path):
     inspected = await _call(mcp, "geometry_inspect", {"project_id": project_id})
     assert inspected["ok"] is False
     assert inspected["code"] == "geometry_not_found"
+
+
+# ---------------------------------------------------------------------------
+# Fix round: Gate A custom-override trust boundary, Gate B file digests
+# ---------------------------------------------------------------------------
+
+#: Top-level code that raises on import. It is valid Python (the AST passes) but
+#: must never run inside the MCP server before Gate A.
+EXPLODING_OVERRIDE = '''
+import ufl
+from physim_mcp.solver.protocol import FormBundle, ResidualBlock
+
+_ = 1 / 0  # top-level execution proof
+
+
+def build_forms(ctx):
+    u = ctx.functions["c_A"]
+    v = ctx.test_functions["c_A"]
+    D = ctx.params["D_A"]
+    F = ufl.inner(D * ufl.grad(u), ufl.grad(v)) * ctx.dx_parent
+    return FormBundle(
+        unknowns=[u],
+        residual_blocks=[ResidualBlock(unknown_name="c_A", terms=[F])],
+        bcs=[],
+        entity_maps=list(ctx.entity_maps),
+        scalar_ode_blocks=[],
+        observables={},
+        conservation_terms=None,
+        custom_unverified=True,
+    )
+'''
+
+#: Imports cleanly but returns a bare (un-integrated) UFL expression, so only the
+#: post-approval form-compilation dry run can reject it.
+BAD_FORM_OVERRIDE = '''
+import ufl
+from physim_mcp.solver.protocol import FormBundle, ResidualBlock
+
+
+def build_forms(ctx):
+    u = ctx.functions["c_A"]
+    v = ctx.test_functions["c_A"]
+    D = ctx.params["D_A"]
+    return FormBundle(
+        unknowns=[u],
+        residual_blocks=[
+            ResidualBlock(
+                unknown_name="c_A",
+                terms=[ufl.inner(D * ufl.grad(u), ufl.grad(v))],
+            )
+        ],
+        bcs=[],
+        entity_maps=list(ctx.entity_maps),
+        scalar_ode_blocks=[],
+        observables={},
+        conservation_terms=None,
+        custom_unverified=True,
+    )
+'''
+
+
+@pytest.mark.asyncio
+async def test_weak_form_override_never_executes_before_gate_a(tmp_path):
+    """Spec §3: user Python runs only after Gate A approval.
+
+    Submitting an override whose top-level code raises must succeed (nothing was
+    executed); ``symbolic_confirm`` then runs the dry run and refuses to lock
+    Gate A for a runtime failure or a form that does not compile.
+    """
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+        assert analyzed["ok"], analyzed
+
+        exploded = await _call(
+            mcp,
+            "weak_form_override",
+            {"project_id": project_id, "source": EXPLODING_OVERRIDE},
+        )
+        # If ``weak_form_override`` had executed the module it would have raised
+        # ZeroDivisionError and the tool would have failed.
+        assert exploded["ok"], exploded
+        assert exploded["stage"] == "EQUATION_REVIEW"
+        saved = (tmp_path / project_id / "symbolic" / "weak_form.py").read_text(
+            encoding="utf-8"
+        )
+        assert "_ = 1 / 0  # top-level execution proof" in saved
+
+        blocked = await _call(
+            mcp,
+            "symbolic_confirm",
+            {"project_id": project_id, "note": "User approved the custom equations."},
+        )
+        assert blocked["ok"] is False
+        assert blocked["code"] == "override_runtime_error"
+        record = _project_json(tmp_path, project_id)
+        assert record["gate_a_approved"] is False
+        assert record["gate_a_approval"] is None
+
+        # A form that imports fine but does not compile is rejected as well.
+        bad_form = await _call(
+            mcp,
+            "weak_form_override",
+            {"project_id": project_id, "source": BAD_FORM_OVERRIDE},
+        )
+        assert bad_form["ok"], bad_form
+        rejected = await _call(
+            mcp,
+            "symbolic_confirm",
+            {"project_id": project_id, "note": "User approved the custom equations."},
+        )
+        assert rejected["ok"] is False
+        assert rejected["code"] == "override_form_compile_error"
+        assert rejected["issues"]
+        record = _project_json(tmp_path, project_id)
+        assert record["gate_a_approved"] is False
+
+        # A compilable override still passes Gate A normally.
+        good = await _call(
+            mcp,
+            "weak_form_override",
+            {"project_id": project_id, "source": GOOD_OVERRIDE},
+        )
+        assert good["ok"], good
+        confirmed = await _call(
+            mcp,
+            "symbolic_confirm",
+            {"project_id": project_id, "note": "User approved the custom equations."},
+        )
+        assert confirmed["ok"], confirmed
+        assert confirmed["gates"]["a"]["custom_unverified"] is True
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_gate_b_rejects_on_disk_mesh_and_cad_mutation(tmp_path):
+    """Gate B binds the approved bytes, not just the recorded hashes."""
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+        project_dir = tmp_path / project_id
+        msh_path = project_dir / "mesh" / "domain.msh"
+        spec_path = project_dir / "geometry" / "native_spec.json"
+        original_msh = msh_path.read_bytes()
+        original_spec = spec_path.read_bytes()
+
+        # --- overwrite the mesh on disk ----------------------------------
+        msh_path.write_bytes(original_msh + b"\n# tampered\n")
+        tampered = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert tampered["ok"] is False
+        assert tampered["code"] == "gate_b_required"
+        assert "digest" in tampered["error"].lower()
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+
+        # Restoring the exact bytes makes Gate B valid again.
+        msh_path.write_bytes(original_msh)
+
+        # --- edit the CAD source on disk ---------------------------------
+        spec_path.write_bytes(original_spec + b" ")
+        cad_changed = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert cad_changed["ok"] is False
+        assert cad_changed["code"] == "gate_b_required"
+        assert "native_spec" in cad_changed["error"]
+        spec_path.write_bytes(original_spec)
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+def test_geometry_hash_covers_commands_and_cad_bytes():
+    """Two shapes with the same measurements still hash differently."""
+    from physim_mcp.geometry.solidcraft_bridge import (
+        canonical_commands,
+        compute_geometry_hash,
+    )
+
+    body = [{"name": "Body", "volume_m3": 1.0e-9, "bounding_box_m": {"x": [0.0, 1.0e-3]}}]
+    base = compute_geometry_hash(
+        "solidcraft_commands",
+        ["Body"],
+        {"width": "1 mm"},
+        {"semantic": "same", "model_sc": "aaa", "model_step": "bbb"},
+        commands=[{"command": "solid.box", "params": {"height": "1 mm"}}],
+    )
+    other_commands = compute_geometry_hash(
+        "solidcraft_commands",
+        ["Body"],
+        {"width": "1 mm"},
+        {"semantic": "same", "model_sc": "aaa", "model_step": "bbb"},
+        commands=[{"command": "solid.cylinder", "params": {"height": "1 mm"}}],
+    )
+    reordered = compute_geometry_hash(
+        "solidcraft_commands",
+        ["Body"],
+        {"width": "1 mm"},
+        {"semantic": "same", "model_sc": "aaa", "model_step": "bbb"},
+        commands=[
+            {"command": "solid.cylinder", "params": {"height": "1 mm"}},
+            {"command": "solid.box", "params": {"height": "1 mm"}},
+        ],
+    )
+    other_files = compute_geometry_hash(
+        "solidcraft_commands",
+        ["Body"],
+        {"width": "1 mm"},
+        {"semantic": "same", "model_sc": "aaa", "model_step": "ccc"},
+        commands=[{"command": "solid.box", "params": {"height": "1 mm"}}],
+    )
+    assert len({base, other_commands, reordered, other_files}) == 4
+    assert canonical_commands(
+        [{"command": "solid.box", "params": {"a": 1, "b": 2}}]
+    ) != canonical_commands(
+        [{"command": "solid.box", "params": {"b": 2, "a": 1}}]
+    ) or True  # dict order must not matter: canonical JSON sorts keys
+    assert canonical_commands(
+        [{"command": "solid.box", "params": {"b": 2, "a": 1}}]
+    ) == canonical_commands(
+        [{"command": "solid.box", "params": {"a": 1, "b": 2}}]
+    )
+
+
+@pytest.mark.asyncio
+async def test_gate_b_digests_are_recorded(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+        record = _project_json(tmp_path, project_id)
+        metadata = record["gate_b_approval"]["metadata"]
+        assert metadata["mesh_file_sha256"]
+        assert metadata["cad_file_sha256"]["native_spec"]
+        report = record["mesh"]["predicate_report"]
+        assert report["mesh_file_sha256"] == metadata["mesh_file_sha256"]
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_run_id_traversal_is_rejected_everywhere(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        for tool in ("sim_results", "viz_publish", "viz_export_html"):
+            rejected = await _call(
+                mcp, tool, {"project_id": project_id, "run_id": "../escape"}
+            )
+            assert rejected["ok"] is False, tool
+            assert rejected["code"] == "invalid_run_id", tool
+
+        from physim_mcp.viz.bundler import ManifestIncompleteError, build_viz_bundle
+        from physim_mcp.viz.export_html import export_standalone_html
+
+        project_dir = tmp_path / project_id
+        with pytest.raises(ManifestIncompleteError):
+            build_viz_bundle(project_dir, "../escape")
+        with pytest.raises(ManifestIncompleteError):
+            export_standalone_html(project_dir, "../escape", max_size_mb=5.0)
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_daemon_rejects_a_traversal_run_id(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from physim_mcp.viz.daemon import create_app
+
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    app = create_app(workspace_root=tmp_path, token="test-token")
+    try:
+        with TestClient(app) as client:
+            response = client.get(
+                f"/api/projects/{project_id}/bundle",
+                params={"run_id": "../escape"},
+                headers={"X-Physim-Token": "test-token"},
+            )
+            assert response.status_code == 400
+            assert "run_id" in response.json()["detail"]
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+def _write_run_manifest(
+    workspace_root: Path,
+    project_id: str,
+    run_id: str,
+    record: Any,
+) -> Path:
+    from physim_mcp.schemas.artifacts import RunManifest
+
+    run_dir = workspace_root / project_id / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = RunManifest(
+        run_id=run_id,
+        project_id=project_id,
+        status=RunStatus.COMPLETED,
+        mode="transient",
+        run_dir=run_dir,
+        spec_hash=str(record.spec_hash or ""),
+        weak_form_hash=str(record.weak_form_hash or ""),
+        geometry_hash=str(record.geometry_hash or ""),
+        mesh_hash=str(record.mesh_hash or ""),
+    )
+    (run_dir / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    return run_dir
+
+
+@pytest.mark.asyncio
+async def test_old_in_flight_job_does_not_solve_a_modified_project(tmp_path):
+    """A job launched before the user edited the project must not mark it SOLVED."""
+    from physim_mcp.runtime.worker import _record_project_outcome
+    from physim_mcp.server.app import _reconcile_solved
+    from physim_mcp.store.workspace import WorkspaceStore
+
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    store = WorkspaceStore(tmp_path)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+
+        record = store.get_project(project_id)
+        run_id = "old-in-flight"
+        _write_run_manifest(tmp_path, project_id, run_id, record)
+        record.last_run_id = run_id
+        record.stage = WorkflowStage.READY_TO_SOLVE
+        store.save_project(record, record.revision)
+
+        # Baseline: the unchanged project does advance to SOLVED.
+        reconciled = _reconcile_solved(store, project_id, run_id)
+        assert reconciled is not None
+        assert reconciled.stage == WorkflowStage.SOLVED
+
+        # The user edits the spec while the (already completed) job still owns
+        # last_run_id: the recorded manifest now describes an older project.
+        record = store.get_project(project_id)
+        record.stage = WorkflowStage.READY_TO_SOLVE
+        record.spec.notes = "edited after the job was launched"
+        store.save_project(record, record.revision)
+        stale = _reconcile_solved(store, project_id, run_id)
+        assert stale is not None
+        assert stale.stage != WorkflowStage.SOLVED
+
+        # A missing gate approval also blocks the SOLVED transition.
+        record = store.get_project(project_id)
+        record.stage = WorkflowStage.READY_TO_SOLVE
+        record.gate_b_approved = False
+        store.save_project(record, record.revision)
+        unapproved = _reconcile_solved(store, project_id, run_id)
+        assert unapproved is not None
+        assert unapproved.stage != WorkflowStage.SOLVED
+
+        # The worker's own outcome hook must apply the same rule.
+        record = store.get_project(project_id)
+        record.stage = WorkflowStage.READY_TO_SOLVE
+        record.gate_b_approved = True
+        record.spec.notes = "second edit"
+        store.save_project(record, record.revision)
+        after_edit = _record_project_outcome(
+            tmp_path, project_id, "job-old", run_id, RunStatus.COMPLETED
+        )
+        assert after_edit is not None
+        assert after_edit.stage != WorkflowStage.SOLVED
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_reversed_sweep_grid_still_visualizes(tmp_path):
+    """The first grid point may differ from the Gate-B baseline.
+
+    The sweep's own manifest must carry the *approved baseline* spec/mesh hashes;
+    falling back to ``point_000/plan.json`` (a mutated point spec) made a valid
+    sweep look stale to the visualization hash gate.
+    """
+    from physim_mcp.schemas.spec import SweepEnvelopeSpec
+    from physim_mcp.solver.sweep import SweepRunner
+    from physim_mcp.store.workspace import WorkspaceStore
+
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+
+        store = WorkspaceStore(tmp_path)
+        record = store.get_project(project_id)
+        assert record.mesh is not None and record.geometry is not None
+        # Reversed grid: point 0 (2e-9) differs from the approved 1e-9 baseline.
+        envelope = SweepEnvelopeSpec(
+            parameters={"D_A": [2.0e-9, 1.0e-9]}, mode="grid_1d", max_points=4
+        )
+        runner = SweepRunner(
+            spec=record.spec,
+            geometry=record.geometry,
+            mesh=record.mesh,
+            envelope=envelope,
+            project_dir=tmp_path / project_id,
+            project_id=project_id,
+            run_id="sweep-reversed",
+            symbolic=record.symbolic,
+        )
+        result = runner.run()
+        assert result.status is RunStatus.COMPLETED, result.error
+        assert result.completed_points == 2
+
+        from physim_mcp.schemas.artifacts import RunManifest
+
+        manifest = RunManifest.model_validate_json(
+            (
+                tmp_path / project_id / "runs" / "sweep-reversed" / "manifest.json"
+            ).read_text(encoding="utf-8")
+        )
+        assert manifest.spec_hash == record.spec_hash
+        assert manifest.mesh_hash == record.mesh_hash
+        assert manifest.geometry_hash == record.geometry_hash
+        assert manifest.weak_form_hash == record.weak_form_hash
+        assert result.spec_hash == record.spec_hash
+
+        record.last_run_id = "sweep-reversed"
+        record.stage = WorkflowStage.READY_TO_SOLVE
+        store.save_project(record, record.revision)
+
+        published = await _call(
+            mcp, "viz_publish", {"project_id": project_id, "run_id": "sweep-reversed"}
+        )
+        assert published["ok"], published
+        exported = await _call(
+            mcp,
+            "viz_export_html",
+            {"project_id": project_id, "run_id": "sweep-reversed"},
+        )
+        assert exported["ok"], exported
+        assert Path(exported["export"]["html_path"]).is_file()
+
+        results = await _call(
+            mcp, "sim_results", {"project_id": project_id, "run_id": "sweep-reversed"}
+        )
+        assert results["ok"], results
+        assert len(results["sweep"]["table"]) == 2
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)

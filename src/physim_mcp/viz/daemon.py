@@ -447,7 +447,12 @@ def create_app(workspace_root: Path | str, *, token: str = "") -> FastAPI:
 
     def _resolve_run(project_dir: Path, run_id: str | None) -> str:
         if run_id:
-            return str(run_id)
+            from physim_mcp.viz.bundler import ManifestIncompleteError, validate_run_id
+
+            try:
+                return validate_run_id(project_dir, str(run_id))
+            except ManifestIncompleteError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         project = _project_record(project_dir)
         candidate = str(project.get("last_run_id") or "")
         if candidate:

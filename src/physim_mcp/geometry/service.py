@@ -323,6 +323,7 @@ def _source_meta(
         "native_spec_path": (
             str(artifact.native_spec_path) if artifact.native_spec_path else None
         ),
+        "file_sha256": dict(artifact.file_sha256),
         "notes": artifact.notes,
         "warnings": list(artifact.warnings),
         "source_meta": artifact.source_meta,
@@ -551,6 +552,7 @@ async def geometry_inspect(
         "model_sc": meta.get("model_sc"),
         "model_step": meta.get("model_step"),
         "native_spec_path": meta.get("native_spec_path"),
+        "file_sha256": dict(meta.get("file_sha256") or {}),
         "original_source": meta.get("original_source"),
         "warnings": warnings,
         "notes": str(meta.get("notes") or ""),

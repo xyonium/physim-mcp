@@ -232,12 +232,79 @@ def require_gate_a(record: ProjectRecord) -> GateApproval:
     return approval
 
 
-def require_gate_b(record: ProjectRecord) -> GateApproval:
+def _recorded_file_digest(container: Any, key: str) -> str:
+    """Read a recorded SHA-256 digest out of an artifact/report mapping."""
+    if container is None:
+        return ""
+    if isinstance(container, Mapping):
+        for candidate in (key, f"{key}_sha256"):
+            value = container.get(candidate)
+            if isinstance(value, str) and value:
+                return value
+        nested = container.get("file_sha256")
+        if isinstance(nested, Mapping):
+            value = nested.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
+def _artifact_path(
+    path: Any, project_dir: str | Path | None
+) -> Path | None:
+    """Resolve a recorded artifact path (relative paths use ``project_dir``)."""
+    if path is None or not str(path):
+        return None
+    target = Path(path)
+    if not target.is_absolute() and project_dir is not None:
+        target = Path(project_dir).expanduser() / target
+    return target
+
+
+def _verify_on_disk_file(
+    *,
+    label: str,
+    path: Path | None,
+    expected: str,
+    code: str = "gate_b_required",
+    gate: str = "B",
+) -> None:
+    """Fail when an approved on-disk file is missing or has changed bytes."""
+    if path is None or not str(path):
+        return
+    target = Path(path)
+    if not target.is_file():
+        raise GateError(
+            code,
+            f"Gate B is stale: the approved {label} is missing at {target}. "
+            "Rebuild it and re-approve Gate B.",
+            gate=gate,
+            details={"path": str(target), "label": label},
+        )
+    if not expected:
+        return
+    actual = sha256_file(target)
+    if actual != expected:
+        raise GateError(
+            code,
+            f"Gate B is stale: the on-disk {label} at {target} no longer matches the "
+            f"approved digest (on disk={actual}, approved={expected}). Rebuild it and "
+            "call geometry_confirm again.",
+            gate=gate,
+            details={"path": str(target), "label": label, "expected": expected, "actual": actual},
+        )
+
+
+def require_gate_b(
+    record: ProjectRecord, project_dir: str | Path | None = None
+) -> GateApproval:
     """Return the Gate B approval, or raise :class:`GateError`.
 
-    Gate B is valid only when the approval exists and its ``geometry_hash`` and
-    ``mesh_hash`` still match the live project state, and ``mesh/domain.msh``
-    still exists on disk.
+    Gate B is valid only when the approval exists, its ``geometry_hash`` and
+    ``mesh_hash`` still match the live project state, and the *bytes* of the
+    approved artifacts are unchanged on disk: overwriting ``mesh/domain.msh`` or
+    ``geometry/model.step`` after the approval must invalidate the gate even
+    though the recorded hashes in ``project.json`` still look consistent.
     """
     if not isinstance(record, ProjectRecord):
         raise GateError("invalid_record", "require_gate_b() expects a ProjectRecord")
@@ -312,6 +379,33 @@ def require_gate_b(record: ProjectRecord) -> GateApproval:
             "Gate B is stale: the geometry artifact is missing or does not match "
             "record.geometry_hash. Build/import the geometry and re-approve Gate B.",
             gate="B",
+        )
+
+    # 3. File-level identity: the recorded SHA-256 of every artifact file must
+    # still describe the bytes on disk.
+    report = mesh.predicate_report or {}
+    recorded_mesh_sha = _recorded_file_digest(report, "mesh_file_sha256")
+    if recorded_mesh_sha:
+        _verify_on_disk_file(
+            label="mesh",
+            path=_artifact_path(msh_path, project_dir),
+            expected=recorded_mesh_sha,
+        )
+    cad_digests = dict(report.get("cad_file_sha256") or {})
+    if not cad_digests:
+        cad_digests = dict(getattr(geometry, "file_sha256", {}) or {})
+    cad_paths = {
+        "model_sc": getattr(geometry, "model_sc", None),
+        "model_step": getattr(geometry, "model_step", None),
+        "native_spec": getattr(geometry, "native_spec_path", None),
+    }
+    for key, expected in cad_digests.items():
+        if not expected:
+            continue
+        _verify_on_disk_file(
+            label=f"CAD file {key}",
+            path=_artifact_path(cad_paths.get(key), project_dir),
+            expected=str(expected),
         )
     return approval
 
@@ -711,6 +805,32 @@ async def confirm_gate_a(
             gate="A",
         )
 
+    # A custom ``weak_form_override`` is user Python: spec §3 allows executing it
+    # only *after* Gate A approval, so the synthetic-mesh dry run happens here -
+    # after the explicit note/elicitation - and still before the gate is locked.
+    if record.weak_form_override:
+        from physim_mcp.symbolic.override import validate_override_source
+
+        source = weak_form.read_text(encoding="utf-8")
+        issues, _bundle = validate_override_source(
+            source, project_dir / WEAK_FORM_FILENAME, spec=record.spec
+        )
+        errors = [issue for issue in issues if issue.severity == "error"]
+        if errors:
+            code = (
+                "override_form_compile_error"
+                if any(issue.code == "override_form_compile_error" for issue in errors)
+                else "override_runtime_error"
+            )
+            raise GateError(
+                code,
+                "the custom weak-form override cannot be compiled on a synthetic mesh; "
+                "Gate A was not locked: "
+                + "; ".join(issue.message for issue in errors),
+                gate="A",
+                issues=errors,
+            )
+
     prospective_spec = _prospective_reduced_spec(record.spec, reductions)
     prospective_spec_hash = hash_canonical(prospective_spec)
     # Mirror ``save_project``'s own "spec changed" definition (it also treats a
@@ -846,6 +966,7 @@ async def confirm_gate_b(
             gate="B",
         )
     record = store.get_project(project_id)
+    project_path = store.project_dir(project_id)
     require_gate_a(record)
 
     if record.geometry is None or not record.geometry_hash:
@@ -869,6 +990,33 @@ async def confirm_gate_b(
             gate="B",
             details={"msh_path": str(msh_path) if msh_path is not None else None},
         )
+    # The approval binds the *bytes* on disk, not only the recorded hashes: a
+    # file overwritten between mesh_generate and geometry_confirm cannot be
+    # approved silently.
+    report = record.mesh.predicate_report or {}
+    recorded_mesh_sha = _recorded_file_digest(report, "mesh_file_sha256")
+    if recorded_mesh_sha:
+        _verify_on_disk_file(
+            label="mesh",
+            path=_artifact_path(msh_path, project_path),
+            expected=recorded_mesh_sha,
+        )
+    geometry = record.geometry
+    cad_digests = dict(report.get("cad_file_sha256") or {})
+    if not cad_digests and geometry is not None:
+        cad_digests = dict(getattr(geometry, "file_sha256", {}) or {})
+    cad_paths = {
+        "model_sc": getattr(geometry, "model_sc", None),
+        "model_step": getattr(geometry, "model_step", None),
+        "native_spec": getattr(geometry, "native_spec_path", None),
+    }
+    for key, expected in cad_digests.items():
+        if expected:
+            _verify_on_disk_file(
+                label=f"CAD file {key}",
+                path=_artifact_path(cad_paths.get(key), project_path),
+                expected=str(expected),
+            )
 
     envelope = coerce_sweep_envelope(sweep_envelope) if sweep_envelope is not None else None
 
@@ -883,7 +1031,13 @@ async def confirm_gate_b(
             gate="B",
         )
 
-    metadata: dict[str, Any] = {"msh_path": str(msh_path)}
+    metadata: dict[str, Any] = {
+        "msh_path": str(msh_path),
+        "mesh_file_sha256": recorded_mesh_sha,
+        "cad_file_sha256": {
+            str(key): str(value) for key, value in cad_digests.items() if value
+        },
+    }
     if envelope is not None:
         envelope_hash = hash_canonical(envelope)
         metadata["sweep_envelope_hash"] = envelope_hash

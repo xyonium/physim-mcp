@@ -391,22 +391,25 @@ class _WeakFormGenerator:
         raise CodegenError(f"trace() references unknown field {field!r} at {context.path}")
 
     def _temperature_constant(self, context: _EmitContext) -> str:
-        """Constant operating-point temperature used by isothermal reductions."""
-        if "T_operating" in self.param_names:
-            if context.values:
-                self.uses_param_value = True
-                return f"_param_value(ctx, {_quote('T_operating')})"
-            if context.submesh_region is not None:
-                self.uses_submesh_param = True
-                return (
-                    f"_submesh_param(ctx, {_quote(context.submesh_region)}, "
-                    f"{_quote('T_operating')})"
-                )
-            return 'ctx.params["T_operating"]'
-        initial = _constant_value(self.spec.thermal.initial_value)
-        if initial is not None:
-            return _format_number(float(initial))
-        return _format_number(float(self.spec.operating_point.temperature))
+        """Constant operating-point temperature used by isothermal reductions.
+
+        Whenever thermal transport is not an active unknown the temperature is
+        the single scalar ``ctx.params["T_operating"]``: it carries
+        ``operating_point.temperature`` (converted to kelvin by
+        :func:`~physim_mcp.symbolic.pint_checker.collect_si_parameters`) and
+        stays sweepable.  Emitting a literal instead would silently ignore the
+        declared operating point.
+        """
+        if context.values:
+            self.uses_param_value = True
+            return f"_param_value(ctx, {_quote('T_operating')})"
+        if context.submesh_region is not None:
+            self.uses_submesh_param = True
+            return (
+                f"_submesh_param(ctx, {_quote(context.submesh_region)}, "
+                f"{_quote('T_operating')})"
+            )
+        return 'ctx.params["T_operating"]'
 
     # ------------------------------------------------------------------
     # Geometry helpers used by the generated module
@@ -735,7 +738,15 @@ class _WeakFormGenerator:
                     submesh_only=True,
                 ),
             )
-            diffusion = f"ufl.inner(({diffusivity}) * ufl.grad({theta}), ufl.grad({test}))"
+            # The surface residual lives in molar flux units
+            # (mol/(m^2*s)), so the transient accumulation (Gamma*dtheta/dt) and
+            # every source already carry Gamma_max.  The diffusion term is a
+            # *flux divergence* and must carry the same factor, otherwise
+            # doubling Gamma_max would change the coverage profile.
+            diffusion = (
+                f"{self._diffusion_scale(field)}"
+                f"ufl.inner(({diffusivity}) * ufl.grad({theta}), ufl.grad({test}))"
+            )
             weight = self._surface_weight(field.interface)
             surface_measure = f"ctx.dx_surfaces[{_quote(field.interface)}]"
             self._append(target, self._integral(diffusion, surface_measure, weight=weight))
@@ -782,6 +793,25 @@ class _WeakFormGenerator:
         if gamma_max.name in self.param_names:
             return f"ctx.params[{_quote(gamma_max.name)}]"
         return _format_number(float(gamma_max.value))
+
+    def _diffusion_scale(self, field: SurfaceFieldSpec) -> str:
+        """``Gamma_max`` factor for a surface-diffusion term (or ``""``).
+
+        The diffusion integral is a *cell* integral on the facet submesh, so the
+        factor must be the per-submesh ``Constant`` copy: referencing the
+        parent-mesh ``ctx.params[...]`` Constant would add a second (parent)
+        domain to the form, which FFCx rejects for a codim-0 coefficient.
+        """
+        gamma_max = field.gamma_max
+        if field.representation != "coverage" or gamma_max is None:
+            return ""
+        if gamma_max.name in self.param_names:
+            self.uses_submesh_param = True
+            return (
+                f"(_submesh_param(ctx, {_quote(field.interface)}, "
+                f"{_quote(gamma_max.name)})) * "
+            )
+        return f"({_format_number(float(gamma_max.value))}) * "
 
     def _surface_weight(self, region: str) -> str | None:
         if self.weight_kind == "axisymmetric":
@@ -933,8 +963,36 @@ class _WeakFormGenerator:
             pairs = ", ".join(f"{_quote(key)}: {value}" for key, value in entry.items())
             self.body.append(f"    observables[{_quote(observable.name)}] = {{{pairs}}}")
 
+    def _known_regions(self) -> set[str]:
+        return self.subdomain_names | self.boundary_names | set(self.interface_by_name)
+
+    def _check_observable_references(self, index: int, observable: ObservableSpec) -> None:
+        """Reject observables that name a field/region the spec does not declare.
+
+        Substituting ``1.0`` (or the parent measure) for an unknown reference
+        produces a plausible-looking KPI for physics that does not exist, so it
+        is a hard codegen error instead.
+        """
+        path = f"observables[{index}]"
+        field_name = observable.field
+        known_fields = set(self.bulk_names) | set(self._surface_by_name)
+        if field_name in _TEMPERATURE_ALIASES:
+            known_fields.add(field_name)
+        if field_name and field_name not in known_fields:
+            raise CodegenError(
+                f"observable {observable.name!r} at {path} references unknown field "
+                f"{field_name!r} (declared fields: {sorted(known_fields)})"
+            )
+        region = observable.region
+        if region and region not in self._known_regions():
+            raise CodegenError(
+                f"observable {observable.name!r} at {path} references unknown region "
+                f"{region!r} (declared regions: {sorted(self._known_regions())})"
+            )
+
     def _observable_entry(self, index: int, observable: ObservableSpec) -> dict[str, str] | None:
         path = f"observables[{index}]"
+        self._check_observable_references(index, observable)
         field_name = observable.field
         value = self._field_value(field_name) if field_name else None
         if field_name in self._surface_by_name and self.is_1d:
@@ -1012,6 +1070,80 @@ class _WeakFormGenerator:
             entry["average"] = "False"
         return entry
 
+    def _bc_flux_integrand(
+        self, bc_index: int, bc: Any, field_name: str
+    ) -> str | None:
+        """Outward natural flux of a ``neumann``/``nonlinear_flux``/``robin`` BC.
+
+        The sign convention is identical to ``RateLawSpec.boundary_flux``: the
+        returned expression is the flux *leaving* the bulk control volume, so
+        the same ``+integral`` slot in the discrete balance applies.
+        """
+        interface = self.interface_by_name.get(bc.boundary)
+        side = bc.side
+        if interface is not None:
+            side = self._interface_side(interface, field_name, bc.side)
+        side_code = (
+            f"({_quote(side)})"
+            if interface is not None and side in ("+", "-")
+            else ""
+        )
+        if bc.kind == "robin":
+            if bc.htc is None:
+                return None
+            coefficient = self._emit(
+                bc.htc, _EmitContext(path=f"bcs[{bc_index}].htc")
+            )
+            ambient = (
+                self._emit(
+                    bc.ambient, _EmitContext(path=f"bcs[{bc_index}].ambient")
+                )
+                if bc.ambient is not None
+                else "0.0"
+            )
+            value = f"ctx.functions[{_quote(field_name)}]{side_code}"
+            return f"({coefficient}) * ({value} - ({ambient}))"
+        if _source_zero(bc.expr):
+            return None
+        return self._emit(
+            bc.expr,
+            _EmitContext(
+                path=f"bcs[{bc_index}].expr",
+                side=side if interface is not None else None,
+            ),
+        )
+
+    def _append_bc_flux_conservation(
+        self, target: str, field_name: str, key_prefix: str, weight: str | None
+    ) -> None:
+        """Add every natural BCSpec boundary flux to the conservation dict."""
+        for bc_index, bc in enumerate(self.spec.bcs):
+            if bc.kind == "dirichlet":
+                continue
+            if bc.field != field_name and not (
+                field_name == "T" and bc.field in _TEMPERATURE_ALIASES
+            ):
+                continue
+            integrand = self._bc_flux_integrand(bc_index, bc, field_name)
+            if integrand is None:
+                continue
+            measure = self._term_measure(bc.boundary)
+            self.body.append(
+                f"    conservation[{_quote(f'{key_prefix}_bc{bc_index}')}] = "
+                f"{self._integral(integrand, measure, weight=weight)}"
+            )
+
+    def _conservation_has_dirichlet_bc(self) -> dict[str, bool]:
+        """Fields whose essential BC makes the discrete balance an *open* system."""
+        fields: dict[str, bool] = {}
+        for bc in self.spec.bcs:
+            if bc.kind != "dirichlet":
+                continue
+            name = "T" if bc.field in _TEMPERATURE_ALIASES else bc.field
+            if name in self.bulk_names or (name == "T" and self.thermal_active):
+                fields[name] = True
+        return fields
+
     def _conservation(self) -> bool:
         """Emit conservation diagnostics; return True when any were emitted."""
         if not (self.bulk_fields or self.thermal_active or (self.surface_fields and not self.is_1d)):
@@ -1073,6 +1205,12 @@ class _WeakFormGenerator:
                     f"{self._integral(self._scaled_source(rate_law, expression), measure_expression, weight=weight)}"
                 )
 
+            # Natural (Neumann/nonlinear_flux/robin) BCSpec fluxes are part of
+            # the same outward-flux bookkeeping as declared boundary_flux laws.
+            self._append_bc_flux_conservation(
+                "conservation", name, f"bulk_{name}_flux", weight
+            )
+
         if self.thermal_active:
             measure = self._measure(list(self.spec.thermal.domains))
             weight = "w" if self.weight_kind != "none" else None
@@ -1081,6 +1219,9 @@ class _WeakFormGenerator:
             self.body.append(
                 f"    conservation[{_quote('thermal_inventory')}] = "
                 f"{self._integral(f'({density}) * ({heat_capacity}) * ctx.functions[\"T\"]', measure, weight=weight)}"
+            )
+            self._append_bc_flux_conservation(
+                "conservation", "T", "thermal_flux", weight
             )
 
         if self.is_1d:
@@ -1233,10 +1374,22 @@ class _WeakFormGenerator:
                 [
                     "def _make_dirichlet(ctx, field, region, value):",
                     "    space = ctx.spaces[field]",
-                    "    tag = ctx.facet_tag_ids.get(region) if ctx.facet_tag_ids else None",
-                    "    if tag is None or ctx.facet_tags is None or space.mesh is not ctx.mesh:",
+                    "    if space.mesh is not ctx.mesh:",
+                    "        # Submesh-restricted spaces cannot be located from the parent",
+                    "        # facet tags; the adapter adds those BCs itself.",
                     "        return None",
+                    "    tag = ctx.facet_tag_ids.get(region) if ctx.facet_tag_ids else None",
+                    "    if tag is None or ctx.facet_tags is None:",
+                    "        raise ValueError(",
+                    "            f'Dirichlet BC region {region!r} is not bound to a facet tag '",
+                    "            'in this FormContext'",
+                    "        )",
                     "    facets = ctx.facet_tags.indices[ctx.facet_tags.values == tag]",
+                    "    if facets.size == 0:",
+                    "        raise ValueError(",
+                    "            f'Dirichlet BC region {region!r} matches zero facets; the '",
+                    "            'declared predicate selects no boundary of this mesh'",
+                    "        )",
                     "    fdim = ctx.mesh.topology.dim - 1",
                     "    dofs = dolfinx.fem.locate_dofs_topological(space, fdim, facets)",
                     "    if isinstance(value, int):",
@@ -1244,13 +1397,16 @@ class _WeakFormGenerator:
                     "    if isinstance(value, (float, complex)):",
                     "        return dolfinx.fem.dirichletbc(value, dofs, space)",
                     "    if isinstance(value, dolfinx.fem.Constant):",
+                    "        # A parameter reference stays live through the Constant itself.",
                     "        return dolfinx.fem.dirichletbc(value, dofs, space)",
                     "    function = dolfinx.fem.Function(space)",
                     "    points = space.element.interpolation_points",
                     "    if callable(points):",
                     "        points = points()",
-                    "    function.interpolate(dolfinx.fem.Expression(value, points))",
-                    "    return dolfinx.fem.dirichletbc(function, dofs, space)",
+                    "    expression = dolfinx.fem.Expression(value, points)",
+                    "    function.interpolate(expression)",
+                    "    ctx.dirichlet_updates.append((function, expression))",
+                    "    return dolfinx.fem.dirichletbc(function, dofs)",
                     "",
                     "",
                 ]
@@ -1292,6 +1448,16 @@ class _WeakFormGenerator:
             "        conservation_terms=conservation," if has_conservation else "        conservation_terms=None,"
         )
         lines.append("        custom_unverified=False,")
+        dirichlet = self._conservation_has_dirichlet_bc()
+        if dirichlet:
+            entries = ", ".join(f"{_quote(name)}: True" for name in dirichlet)
+            lines.append(
+                '        diagnostics={"conservation_has_dirichlet_bc": {'
+                + entries
+                + "}},"
+            )
+        else:
+            lines.append('        diagnostics={"conservation_has_dirichlet_bc": {}},')
         lines.append("    )")
         return lines
 

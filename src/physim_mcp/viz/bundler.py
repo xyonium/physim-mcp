@@ -32,6 +32,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -54,6 +55,7 @@ __all__ = [
     "build_viz_bundle",
     "bundle_payload",
     "load_bundle",
+    "validate_run_id",
     "VIZ_DIRNAME",
 ]
 
@@ -186,12 +188,33 @@ def _colormap_for(name: str) -> str:
 # ---------------------------------------------------------------------------
 # Manifest loading / gating
 # ---------------------------------------------------------------------------
+#: A run id is a single directory under ``runs/`` (no separators or traversal).
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_run_id(project_dir: Path | str, run_id: str) -> str:
+    """Return ``run_id`` if it is a safe single path component, else raise."""
+    text = str(run_id or "").strip()
+    if not _RUN_ID_RE.match(text) or ".." in text:
+        raise ManifestIncompleteError(
+            f"invalid run_id {run_id!r}: expected a single path component matching "
+            "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no '/', '\\' or '..')"
+        )
+    runs_root = (Path(project_dir) / "runs").resolve()
+    candidate = (runs_root / text).resolve()
+    if not candidate.is_relative_to(runs_root):  # pragma: no cover - regex blocks it
+        raise ManifestIncompleteError(
+            f"invalid run_id {run_id!r}: it escapes the project's runs/ directory"
+        )
+    return text
+
+
 def _manifest_path(project_dir: Path, run_id: str) -> Path:
-    return Path(project_dir) / "runs" / str(run_id) / "manifest.json"
+    return Path(project_dir) / "runs" / validate_run_id(project_dir, run_id) / "manifest.json"
 
 
 def _load_manifest(project_dir: Path, run_id: str) -> tuple[RunManifest, Path, dict]:
-    run_dir = Path(project_dir) / "runs" / str(run_id)
+    run_dir = Path(project_dir) / "runs" / validate_run_id(project_dir, run_id)
     path = run_dir / "manifest.json"
     if not path.is_file():
         raise ManifestIncompleteError(
@@ -261,7 +284,17 @@ def _check_project_hashes(
     expected_mesh = str(project.get("mesh_hash") or "")
     manifest_spec = str(manifest.spec_hash or "")
     manifest_mesh = str(manifest.mesh_hash or "")
-    plan_spec, plan_mesh = _plan_hashes(run_dir)
+    # A multi-point sweep records the *approved baseline* identity on its own
+    # manifest.  Falling back to ``point_000/plan.json`` would compare the
+    # mutated first grid point (e.g. a reversed parameter grid) with the
+    # project hashes and reject a perfectly valid sweep as stale.
+    is_sweep = str(manifest.mode or "") == "sweep" or bool(
+        manifest.total_points or manifest.completed_points
+    )
+    if is_sweep:
+        plan_spec, plan_mesh = "", ""
+    else:
+        plan_spec, plan_mesh = _plan_hashes(run_dir)
     actual_spec = manifest_spec or plan_spec
     actual_mesh = manifest_mesh or plan_mesh
 

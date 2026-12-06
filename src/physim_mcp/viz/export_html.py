@@ -46,7 +46,16 @@ import numpy as np
 
 from physim_mcp.viz.bundler import build_viz_bundle, bundle_payload, load_bundle
 
-__all__ = ["export_standalone_html", "STATIC_DIR", "MIN_FRAMES"]
+__all__ = [
+    "ExportBudgetExceeded",
+    "export_standalone_html",
+    "STATIC_DIR",
+    "MIN_FRAMES",
+]
+
+
+class ExportBudgetExceeded(ValueError):
+    """The requested ``max_size_mb`` cannot be met even at minimum fidelity."""
 
 STATIC_DIR = Path(__file__).with_name("static")
 MIN_FRAMES = 2
@@ -493,7 +502,9 @@ def _render_html(
 
 def _resolve_run_id(project_dir: Path, run_id: str | None) -> str:
     if run_id:
-        return str(run_id)
+        from physim_mcp.viz.bundler import validate_run_id
+
+        return validate_run_id(project_dir, str(run_id))
     project_path = project_dir / "project.json"
     if project_path.is_file():
         try:
@@ -622,16 +633,17 @@ def export_standalone_html(
             best = (size, html, attempt, data)
         chosen_frames = frames_kept
     if chosen_attempt is None or chosen_data is None or best is None:
-        # Nothing fits: fall back to the smallest measured candidate, but still
-        # write a valid, self-contained (if over-budget) report.
+        # Nothing fits - not even the minimum 2-frame, quantized, trimmed
+        # payload.  Writing an over-budget file while reporting ``ok: True``
+        # would silently break the caller's size contract, so fail loudly with
+        # the measured minimum.
         assert best is not None
         size, html, chosen_attempt, chosen_data = best
-        chosen_frames = max(
-            (
-                int(info.get("frames", 0))
-                for info in (chosen_data.get("field_frames") or {}).values()
-            ),
-            default=0,
+        raise ExportBudgetExceeded(
+            f"Cannot export standalone HTML within max_size_mb={budget:g}: "
+            f"minimum achievable size is {size / (1024 * 1024):.3f} MB "
+            f"({size} bytes) at fonts={chosen_attempt['font_mode']}, "
+            f"{MIN_FRAMES} quantized frames and no cell tags/field data."
         )
     else:
         size, html = best[0], best[1]
