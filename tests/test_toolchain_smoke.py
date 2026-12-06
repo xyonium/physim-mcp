@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -30,6 +31,42 @@ def _load_runtime_shim_installer():
 
 
 installer = _load_runtime_shim_installer()
+
+_CHILD_PROBE = (
+    "import json, os, sys\n"
+    "print(json.dumps({\n"
+    "    'argv': sys.argv[1:],\n"
+    "    'preload': os.environ.get('LD_PRELOAD', ''),\n"
+    "    'reexec': os.environ.get('PHYSIM_SHM_REEXEC', ''),\n"
+    "    'custom': os.environ.get('CUSTOM_ENV_VAR', ''),\n"
+    "    'shim_loaded': '_physim_runtime_shim' in sys.modules,\n"
+    "    'lib_mapped': any('libphysim_shm' in line for line in open('/proc/self/maps')),\n"
+    "}))"
+)
+
+
+def _run_child(env_overrides):
+    """Start a real interpreter through the installed .pth startup hook."""
+    cfg = get_config()
+    child_env = os.environ.copy()
+    for variable in (
+        "LD_PRELOAD",
+        "PHYSIM_SHM_REEXEC",
+        "PHYSIM_FORCE_SHM_SHIM",
+        "PHYSIM_SHM_PROBE_DIR",
+        "CUSTOM_ENV_VAR",
+    ):
+        child_env.pop(variable, None)
+    child_env.update(env_overrides)
+    completed = subprocess.run(
+        [str(cfg.python_executable), "-c", _CHILD_PROBE, "--flag", "arg with spaces"],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert completed.stderr == ""
+    return json.loads(completed.stdout)
 
 
 def test_dolfinx_version_and_core_packages():
@@ -99,15 +136,28 @@ def test_runtime_shim_install_preserves_existing_sitecustomize(tmp_path):
     assert installer.install(site_packages) == []
 
 
-def test_runtime_shim_removes_only_legacy_physim_sitecustomize(tmp_path):
+def test_runtime_shim_removes_exact_legacy_sitecustomize(tmp_path):
     site_packages = tmp_path / "site-packages"
     site_packages.mkdir()
     legacy = site_packages / "sitecustomize.py"
-    legacy.write_text('"""PhySim-MCP runtime compatibility shims (legacy install)."""\n', encoding="utf-8")
+    legacy.write_text(installer.LEGACY_SITECUSTOMIZE_TEMPLATE, encoding="utf-8")
 
     installer.install(site_packages)
 
     assert not legacy.exists()
+
+
+def test_runtime_shim_preserves_user_modified_legacy_sitecustomize(tmp_path):
+    site_packages = tmp_path / "site-packages"
+    site_packages.mkdir()
+    legacy = site_packages / "sitecustomize.py"
+    modified = installer.LEGACY_SITECUSTOMIZE_TEMPLATE + "\nUSER_EXTRA = True\n"
+    legacy.write_text(modified, encoding="utf-8")
+
+    installer.install(site_packages)
+
+    assert legacy.exists()
+    assert legacy.read_text(encoding="utf-8") == modified
 
 
 @pytest.fixture
@@ -172,3 +222,29 @@ def test_runtime_shim_reexec_once_guard(shim_harness, monkeypatch):
     runtime_shim._activate_shm_shim()
     assert shim_harness.calls == []
     assert str(shim_harness.lib) in os.environ["LD_PRELOAD"]
+
+
+def test_runtime_shim_real_child_writable_probe_dir(tmp_path):
+    result = _run_child({"PHYSIM_SHM_PROBE_DIR": str(tmp_path)})
+
+    assert result["argv"] == ["--flag", "arg with spaces"]
+    assert result["preload"] == ""
+    assert result["reexec"] == ""
+    assert result["shim_loaded"] is True
+    assert result["lib_mapped"] is False
+
+
+def test_runtime_shim_real_child_reexecutes_once():
+    cfg = get_config()
+    shim_lib = Path(cfg.python_executable).resolve().parent.parent / "lib" / "libphysim_shm.so"
+    if not shim_lib.is_file():
+        pytest.skip("libphysim_shm.so is not built on this host (writable /dev/shm)")
+
+    result = _run_child({"PHYSIM_FORCE_SHM_SHIM": "1", "CUSTOM_ENV_VAR": "keep_me"})
+
+    assert result["argv"] == ["--flag", "arg with spaces"]
+    assert result["reexec"] == "1"
+    assert result["custom"] == "keep_me"
+    assert result["shim_loaded"] is True
+    assert result["lib_mapped"] is True
+    assert str(shim_lib) in result["preload"]
