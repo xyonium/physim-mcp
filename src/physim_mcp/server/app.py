@@ -49,6 +49,7 @@ from physim_mcp.schemas.spec import SweepEnvelopeSpec, ValidationIssue
 from physim_mcp.server.gates import (
     GateError,
     build_symbolic_artifacts,
+    coerce_sweep_envelope,
     confirm_gate_a,
     confirm_gate_b,
     persist_symbolic_artifacts,
@@ -135,17 +136,6 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-def _hashes(record: ProjectRecord | None) -> dict[str, str]:
-    if record is None:
-        return {"spec_hash": "", "weak_form_hash": "", "geometry_hash": "", "mesh_hash": ""}
-    return {
-        "spec_hash": record.spec_hash,
-        "weak_form_hash": record.weak_form_hash,
-        "geometry_hash": record.geometry_hash,
-        "mesh_hash": record.mesh_hash,
-    }
-
-
 def _gate_payload(approval: Any, approved: bool) -> dict[str, Any]:
     if approval is None:
         return {
@@ -190,21 +180,67 @@ def _issue_payload(issue: Any) -> dict[str, Any]:
     return {"severity": "error", "code": "", "message": str(issue)}
 
 
-def _ok(record: ProjectRecord | None, **extra: Any) -> dict[str, Any]:
+_EMPTY_HASHES: dict[str, str | None] = {
+    "spec_hash": None,
+    "weak_form_hash": None,
+    "geometry_hash": None,
+    "mesh_hash": None,
+}
+
+
+def _hashes_dict(record: ProjectRecord | None) -> dict[str, str | None]:
+    """The four workflow hashes, with explicit ``None``s when no record exists."""
+    if record is None:
+        return dict(_EMPTY_HASHES)
+    return {
+        "spec_hash": record.spec_hash,
+        "weak_form_hash": record.weak_form_hash,
+        "geometry_hash": record.geometry_hash,
+        "mesh_hash": record.mesh_hash,
+    }
+
+
+def _envelope(
+    record: ProjectRecord | None,
+    *,
+    ok: bool,
+    code: str | None = None,
+    error: str | None = None,
+    issues: Sequence[Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """The single response envelope shared by every success and failure path.
+
+    Always present: ``ok``, ``project_id``, ``stage`` (``WorkflowStage.name`` or
+    ``None``), ``stage_label``, ``stage_value``, ``revision``, ``hashes`` (with
+    ``None`` values when no record is available) and ``gates``. Errors add
+    ``code``, ``error`` and, when available, ``issues``.
+    """
     payload: dict[str, Any] = {
-        "ok": True,
-        "project_id": record.project_id if record is not None else "",
-        "stage": record.stage.label if record is not None else "",
-        "stage_value": int(record.stage) if record is not None else 0,
-        "revision": record.revision if record is not None else 0,
-        "hashes": _hashes(record),
+        "ok": bool(ok),
+        "project_id": record.project_id if record is not None else None,
+        "stage": record.stage.name if record is not None else None,
+        "stage_label": record.stage.label if record is not None else None,
+        "stage_value": int(record.stage) if record is not None else None,
+        "revision": record.revision if record is not None else None,
+        "hashes": _hashes_dict(record),
         "gates": _gates(record),
     }
+    if not ok:
+        payload["code"] = code or "internal_error"
+        payload["error"] = str(error or "")
+        if issues:
+            payload["issues"] = [_issue_payload(issue) for issue in issues]
     payload.update(extra)
     return _jsonable(payload)
 
 
-def _fail(
+def _ok_envelope(record: ProjectRecord | None, **extra: Any) -> dict[str, Any]:
+    """A successful tool payload (stage/hashes supplied even without a record)."""
+    return _envelope(record, ok=True, **extra)
+
+
+def _error_envelope(
     code: str,
     error: str,
     *,
@@ -212,22 +248,8 @@ def _fail(
     issues: Sequence[Any] | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"ok": False, "code": code, "error": str(error)}
-    if record is not None:
-        payload.update(
-            {
-                "project_id": record.project_id,
-                "stage": record.stage.label,
-                "stage_value": int(record.stage),
-                "revision": record.revision,
-                "hashes": _hashes(record),
-                "gates": _gates(record),
-            }
-        )
-    if issues:
-        payload["issues"] = [_issue_payload(issue) for issue in issues]
-    payload.update(extra)
-    return _jsonable(payload)
+    """A failed tool payload on the same envelope as successes."""
+    return _envelope(record, ok=False, code=code, error=error, issues=issues, **extra)
 
 
 def _failure(exc: BaseException, record: ProjectRecord | None = None, **extra: Any) -> dict[str, Any]:
@@ -271,7 +293,7 @@ def _failure(exc: BaseException, record: ProjectRecord | None = None, **extra: A
         elif name == "SolidCraftError":
             code = "geometry_error"
     message = str(exc) if code != "internal_error" else f"{type(exc).__name__}: {exc}"
-    return _fail(code, message, record=record, issues=issues, **extra)
+    return _error_envelope(code, message, record=record, issues=issues, **extra)
 
 
 def _safe_get(store: WorkspaceStore, project_id: str) -> ProjectRecord | None:
@@ -288,9 +310,15 @@ def _mutate_project(
     *,
     attempts: int = 5,
 ) -> ProjectRecord | None:
-    """Compare-and-swap helper for best-effort status reconciliation."""
+    """CAS helper that **raises** when a mutation cannot be persisted.
+
+    ``None`` means the project does not exist (a legitimate lookup miss).  A
+    reconciliation conflict is never silently downgraded to "return the stale
+    record": the caller must either retry or report the failure.
+    """
     import time
 
+    last_conflict: ConflictError | None = None
     for attempt in range(max(int(attempts), 1)):
         try:
             record = store.get_project(project_id)
@@ -300,12 +328,15 @@ def _mutate_project(
             return record
         try:
             return store.save_project(record, record.revision)
-        except ConflictError:
+        except ConflictError as exc:
+            last_conflict = exc
             time.sleep(min(0.01 * (attempt + 1), 0.1))
-    try:
-        return store.get_project(project_id)
-    except ProjectNotFoundError:  # pragma: no cover - vanished project
-        return None
+    raise ConflictError(
+        f"could not persist project {project_id!r} after {attempts} revision-checked "
+        "attempts" + (f" (last conflict: {last_conflict})" if last_conflict else ""),
+        project_id=project_id,
+        actual_revision=last_conflict.actual_revision if last_conflict else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +351,8 @@ def _project_summary(record: ProjectRecord) -> dict[str, Any]:
         "coordinate_system": record.coordinate_system,
         "schema_version": record.schema_version,
         "revision": record.revision,
-        "stage": record.stage.label,
+        "stage": record.stage.name,
+        "stage_label": record.stage.label,
         "stage_value": int(record.stage),
         "created_at": _jsonable(record.created_at),
         "updated_at": _jsonable(record.updated_at),
@@ -484,39 +516,11 @@ def _geometry_parameter_names(geometry: GeometryArtifact | None) -> set[str]:
     return {str(name) for name in names if str(name).strip()}
 
 
-def _coerce_sweep_envelope(payload: Any) -> SweepEnvelopeSpec:
-    if isinstance(payload, SweepEnvelopeSpec):
-        return payload
-    if not isinstance(payload, Mapping):
-        raise GateError(
-            "invalid_sweep_envelope",
-            "sweep_envelope must be a mapping matching SweepEnvelopeSpec",
-        )
-    try:
-        return SweepEnvelopeSpec.model_validate(dict(payload))
-    except ValidationError as exc:
-        issues = [
-            ValidationIssue(
-                severity="error",
-                code="invalid_sweep_envelope",
-                message=error.get("msg", "invalid value"),
-                path=".".join(str(part) for part in error.get("loc", ())) or None,
-            )
-            for error in exc.errors()
-        ]
-        raise GateError(
-            "invalid_sweep_envelope",
-            "the sweep envelope is invalid: "
-            + "; ".join(issue.message for issue in issues),
-            issues=issues,
-        ) from exc
-
-
 def _resolve_sweep_envelope(
     record: ProjectRecord, payload: Any
 ) -> SweepEnvelopeSpec:
     if payload is not None:
-        return _coerce_sweep_envelope(payload)
+        return coerce_sweep_envelope(payload)
     candidates = [
         record.spec.sweep_envelope,
         (record.metadata or {}).get("sweep_envelope"),
@@ -527,7 +531,7 @@ def _resolve_sweep_envelope(
         if isinstance(candidate, SweepEnvelopeSpec):
             return candidate
         if isinstance(candidate, Mapping):
-            return _coerce_sweep_envelope(candidate)
+            return coerce_sweep_envelope(candidate)
     raise GateError(
         "sweep_envelope_required",
         "sim_sweep needs an approved SweepEnvelopeSpec: pass sweep_envelope, attach it "
@@ -652,6 +656,76 @@ def _validate_sweep_envelope(
 
 
 # ---------------------------------------------------------------------------
+# Run selection / status helpers
+# ---------------------------------------------------------------------------
+def _record_launched_job(record: ProjectRecord, job: Mapping[str, Any]) -> bool:
+    """Make a just-launched job the authoritative current run of the project."""
+    run_id = str(job.get("run_id") or "")
+    if run_id:
+        record.last_run_id = run_id
+    metadata = dict(record.metadata or {})
+    metadata["last_job_id"] = job.get("job_id")
+    metadata["last_job_status"] = job.get("status")
+    metadata["last_job_kind"] = job.get("kind")
+    record.metadata = metadata
+    record.stage = WorkflowStage.READY_TO_SOLVE
+    return True
+
+
+def _run_manifest(project_dir: Path, run_id: str) -> dict[str, Any] | None:
+    """Read ``runs/<run_id>/manifest.json`` (``None`` when absent/corrupt)."""
+    path = Path(project_dir) / "runs" / str(run_id) / "manifest.json"
+    if not path.is_file():
+        return None
+    try:
+        return read_json(path)
+    except (ValueError, OSError):
+        return None
+
+
+def _run_status_failure(
+    record: ProjectRecord,
+    run_id: str,
+    manifest: Mapping[str, Any],
+    *,
+    is_current: bool,
+) -> dict[str, Any] | None:
+    """Turn a non-result run state into an actionable structured error."""
+    status = str(manifest.get("status") or "")
+    if status == RunStatus.CANCELLED.value:
+        return _error_envelope(
+            "run_cancelled",
+            f"run {run_id!r} was cancelled; launch a new sim_run/sim_sweep and wait for "
+            "COMPLETED before reading results or visualizing.",
+            record=record,
+            run_id=run_id,
+            status=status,
+            is_current_run=is_current,
+        )
+    if status == RunStatus.FAILED.value:
+        detail = str(manifest.get("error") or "see the run log for details")
+        return _error_envelope(
+            "run_failed",
+            f"run {run_id!r} failed: {detail}",
+            record=record,
+            run_id=run_id,
+            status=status,
+            is_current_run=is_current,
+        )
+    if status == RunStatus.RUNNING.value:
+        return _error_envelope(
+            "run_in_progress",
+            f"run {run_id!r} is still running; poll sim_status(job_id=...) until it "
+            "reaches COMPLETED.",
+            record=record,
+            run_id=run_id,
+            status=status,
+            is_current_run=is_current,
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Server factory
 # ---------------------------------------------------------------------------
 def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
@@ -687,7 +761,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 coordinate_system=coordinate_system,
                 project_id=project_id,
             )
-            return _ok(record, created=True, project=_project_summary(record))
+            return _ok_envelope(record, created=True, project=_project_summary(record))
         except Exception as exc:
             return _failure(exc)
 
@@ -697,7 +771,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         record: ProjectRecord | None = None
         try:
             record = store.get_project(project_id)
-            return _ok(
+            return _ok_envelope(
                 record,
                 project=_project_summary(record),
                 artifacts=_artifact_paths(store, record),
@@ -713,24 +787,25 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         """List existing projects under the workspace root (cross-session resume)."""
         try:
             records = store.list_projects()
-            return {
-                "ok": True,
-                "count": len(records),
-                "workspace_root": str(store.root),
-                "projects": [
+            return _ok_envelope(
+                None,
+                count=len(records),
+                workspace_root=str(store.root),
+                projects=[
                     {
                         "project_id": record.project_id,
                         "name": record.name,
                         "domain": record.domain,
                         "dimension": record.dimension,
-                        "stage": record.stage.label,
+                        "stage": record.stage.name,
+                        "stage_label": record.stage.label,
                         "revision": record.revision,
                         "last_run_id": record.last_run_id,
                         "updated_at": _jsonable(record.updated_at),
                     }
                     for record in records
                 ],
-            }
+            )
         except Exception as exc:
             return _failure(exc)
 
@@ -746,7 +821,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             record = store.update_spec(
                 project_id, patch, expected_revision=expected_revision
             )
-            return _ok(record, project=_project_summary(record))
+            return _ok_envelope(record, project=_project_summary(record))
         except Exception as exc:
             return _failure(exc, record)
 
@@ -760,7 +835,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
 
             valid, issues, si_params = validate_spec(record.spec)
             if not valid:
-                return _fail(
+                return _error_envelope(
                     "spec_invalid",
                     "the spec has validation errors; fix the reported issues and re-run "
                     "spec_validate",
@@ -773,7 +848,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             if record.stage != target:
                 record.stage = target
                 record = store.save_project(record, record.revision)
-            return _ok(
+            return _ok_envelope(
                 record,
                 valid=True,
                 issues=[_issue_payload(issue) for issue in issues],
@@ -793,7 +868,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
 
             valid, issues, _ = validate_spec(record.spec)
             if not valid:
-                return _fail(
+                return _error_envelope(
                     "spec_invalid",
                     "symbolic_analyze cannot run while the spec has validation errors; "
                     "fix the reported issues and re-run spec_validate.",
@@ -814,7 +889,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                     max(int(record.stage), int(WorkflowStage.EQUATION_REVIEW))
                 )
             saved = store.save_project(record, record.revision)
-            return _ok(
+            return _ok_envelope(
                 saved,
                 symbolic=_symbolic_summary(saved.symbolic),
                 weak_form_path=str(weak_form_path(project_dir)),
@@ -838,10 +913,10 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                     source, target, spec=record.spec
                 )
             except ValueError as exc:
-                return _fail("invalid_override", str(exc), record=record)
+                return _error_envelope("invalid_override", str(exc), record=record)
             errors = [issue for issue in issues if issue.severity == "error"]
             if errors:
-                return _fail(
+                return _error_envelope(
                     "invalid_override",
                     "the custom weak-form override failed validation: "
                     + "; ".join(issue.message for issue in errors),
@@ -850,7 +925,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 )
             fresh = store.get_project(project_id)
             if fresh.spec_hash != record.spec_hash:
-                return _fail(
+                return _error_envelope(
                     "revision_conflict",
                     "the spec changed while the override was being validated; re-submit "
                     "the override against the current spec.",
@@ -868,7 +943,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             store.invalidate_downstream(fresh, WorkflowStage.EQUATION_REVIEW)
             fresh.stage = WorkflowStage.EQUATION_REVIEW
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(
+            return _ok_envelope(
                 saved,
                 weak_form_path=str(target),
                 weak_form_hash=digest,
@@ -896,7 +971,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 accepted_reductions,
                 ctx=ctx,
             )
-            return _ok(
+            return _ok_envelope(
                 saved,
                 confirmed=True,
                 accepted_reductions=list(saved.spec.accepted_reductions),
@@ -930,7 +1005,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             store.invalidate_downstream(fresh, WorkflowStage.GEOMETRY_READY)
             fresh.stage = WorkflowStage.GEOMETRY_READY
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(saved, geometry=_geometry_summary(artifact))
+            return _ok_envelope(saved, geometry=_geometry_summary(artifact))
         except Exception as exc:
             return _failure(exc, record)
 
@@ -952,7 +1027,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             store.invalidate_downstream(fresh, WorkflowStage.GEOMETRY_READY)
             fresh.stage = WorkflowStage.GEOMETRY_READY
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(saved, geometry=_geometry_summary(artifact))
+            return _ok_envelope(saved, geometry=_geometry_summary(artifact))
         except Exception as exc:
             return _failure(exc, record)
 
@@ -968,14 +1043,14 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             try:
                 report = await inspect_geometry(project_dir, spec=record.spec)
             except FileNotFoundError as exc:
-                return _fail("geometry_not_found", str(exc), record=record)
+                return _error_envelope("geometry_not_found", str(exc), record=record)
             warnings = list(report.get("warnings") or [])
             if record.geometry_hash and report.get("geometry_hash") != record.geometry_hash:
                 warnings.append(
                     "geometry/source_meta.json does not match the recorded geometry_hash; "
                     "rebuild or re-import the geometry before Gate B"
                 )
-            return _ok(
+            return _ok_envelope(
                 record,
                 geometry=report,
                 matches_record=bool(
@@ -1000,7 +1075,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             record = store.get_project(project_id)
             require_gate_a(record)
             if record.geometry is None or not record.geometry_hash:
-                return _fail(
+                return _error_envelope(
                     "geometry_required",
                     "mesh_generate requires a built or imported geometry; call "
                     "geometry_build or geometry_import first.",
@@ -1023,7 +1098,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             store.invalidate_downstream(fresh, WorkflowStage.MESH_BC_REVIEW)
             fresh.stage = WorkflowStage.MESH_BC_REVIEW
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(saved, mesh=_mesh_summary(artifact))
+            return _ok_envelope(saved, mesh=_mesh_summary(artifact))
         except Exception as exc:
             return _failure(exc, record)
 
@@ -1041,7 +1116,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             saved = await confirm_gate_b(
                 store, project_id, note, sweep_envelope, ctx=ctx
             )
-            return _ok(
+            return _ok_envelope(
                 saved,
                 confirmed=True,
                 sweep_envelope=(
@@ -1093,10 +1168,27 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 geometry=record.geometry,
                 mesh=record.mesh,
                 workspace_root=store.root,
+                run_id=run_id,
                 solver_options=solver_options or {},
             )
-            fresh = _safe_get(store, project_id) or record
-            return _ok(fresh, job=_job_summary(job), run_id=run_id)
+            try:
+                fresh = _mutate_project(
+                    store,
+                    project_id,
+                    lambda current: _record_launched_job(current, job),
+                )
+            except Exception as exc:
+                return _failure(
+                    exc,
+                    _safe_get(store, project_id) or record,
+                    job=_job_summary(job),
+                    run_id=run_id,
+                )
+            return _ok_envelope(
+                fresh or _safe_get(store, project_id) or record,
+                job=_job_summary(job),
+                run_id=run_id,
+            )
         except Exception as exc:
             return _failure(exc, record)
 
@@ -1117,6 +1209,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             from physim_mcp.runtime.worker import submit_sim_job as submit
 
             assert record.mesh is not None  # require_gate_b guarantees it
+            run_id = uuid4().hex[:12]
             job = submit(
                 project_id,
                 spec=record.spec,
@@ -1124,10 +1217,23 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 geometry=record.geometry,
                 mesh=record.mesh,
                 workspace_root=store.root,
+                run_id=run_id,
             )
-            fresh = _safe_get(store, project_id) or record
-            return _ok(
-                fresh,
+            try:
+                fresh = _mutate_project(
+                    store,
+                    project_id,
+                    lambda current: _record_launched_job(current, job),
+                )
+            except Exception as exc:
+                return _failure(
+                    exc,
+                    _safe_get(store, project_id) or record,
+                    job=_job_summary(job),
+                    run_id=str(job.get("run_id") or run_id),
+                )
+            return _ok_envelope(
+                fresh or _safe_get(store, project_id) or record,
                 job=_job_summary(job),
                 sweep=envelope.model_dump(mode="json"),
             )
@@ -1137,38 +1243,49 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
     @mcp.tool(name="sim_status")
     async def sim_status(job_id: str) -> dict[str, Any]:
         """Query detached-worker progress and liveness (works across MCP restarts)."""
+        record: ProjectRecord | None = None
         try:
             job = get_job_status(store.root, job_id)
+            project_id = str(job.get("project_id") or "")
+            record = _safe_get(store, project_id) if project_id else None
+            run_id = str(job.get("run_id") or "")
+            if (
+                record is not None
+                and str(job.get("status")) == RunStatus.COMPLETED.value
+                and run_id
+                and run_id == record.last_run_id
+            ):
+                record = _reconcile_solved(store, project_id, run_id) or record
+            return _ok_envelope(record, job=_job_summary(job))
         except Exception as exc:
-            return _failure(exc)
-        project_id = str(job.get("project_id") or "")
-        record = _safe_get(store, project_id) if project_id else None
-        if record is not None and str(job.get("status")) == RunStatus.COMPLETED.value:
-            reconciled = _reconcile_solved(store, project_id, str(job.get("run_id") or ""))
-            record = reconciled or record
-        if record is None:
-            return {"ok": True, "job": _job_summary(job)}
-        return _ok(record, job=_job_summary(job))
+            return _failure(exc, record)
 
     @mcp.tool(name="sim_cancel")
     async def sim_cancel(job_id: str) -> dict[str, Any]:
         """Terminate a detached running job cleanly by process group."""
+        record: ProjectRecord | None = None
         try:
             job = cancel_job(store.root, job_id)
+            project_id = str(job.get("project_id") or "")
+            record = _safe_get(store, project_id) if project_id else None
+            run_id = str(job.get("run_id") or "")
+            if (
+                record is not None
+                and str(job.get("status")) == RunStatus.COMPLETED.value
+                and run_id
+                and run_id == record.last_run_id
+            ):
+                record = _reconcile_solved(store, project_id, run_id) or record
+            if job.get("cancel_error"):
+                return _error_envelope(
+                    "cancel_failed",
+                    str(job.get("cancel_error")),
+                    record=record,
+                    job=_job_summary(job),
+                )
+            return _ok_envelope(record, job=_job_summary(job))
         except Exception as exc:
-            return _failure(exc)
-        project_id = str(job.get("project_id") or "")
-        record = _safe_get(store, project_id) if project_id else None
-        if record is not None and str(job.get("status")) == RunStatus.COMPLETED.value:
-            record = _reconcile_solved(store, project_id, str(job.get("run_id") or "")) or record
-        if job.get("cancel_error"):
-            return _fail(
-                "cancel_failed",
-                str(job.get("cancel_error")),
-                record=record,
-                job=_job_summary(job),
-            )
-        return _ok(record, job=_job_summary(job))
+            return _failure(exc, record)
 
     @mcp.tool(name="sim_results")
     async def sim_results(project_id: str, run_id: str | None = None) -> dict[str, Any]:
@@ -1176,47 +1293,45 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         record: ProjectRecord | None = None
         try:
             record = store.get_project(project_id)
-            resolved_run = run_id or record.last_run_id
-            if not resolved_run:
-                return _fail(
+            target = str(run_id or record.last_run_id or "")
+            if not target:
+                return _error_envelope(
                     "run_not_found",
                     f"project {project_id!r} has no recorded runs yet; call sim_run or "
                     "sim_sweep first.",
                     record=record,
                 )
-            run_dir = store.project_dir(project_id) / "runs" / str(resolved_run)
-            manifest_path = run_dir / "manifest.json"
-            if not manifest_path.is_file():
-                return _fail(
+            project_dir = store.project_dir(project_id)
+            is_current = target == (record.last_run_id or "")
+            manifest = _run_manifest(project_dir, target)
+            if manifest is None:
+                return _error_envelope(
                     "run_not_found",
-                    f"no run manifest at {manifest_path}; the run may not have started or "
-                    "the run_id is wrong.",
+                    f"run {target!r} has not produced a manifest yet; poll "
+                    f"sim_status(job_id=...) or wait for the worker to finish.",
                     record=record,
-                    run_id=str(resolved_run),
+                    run_id=target,
+                    is_current_run=is_current,
                 )
-            try:
-                manifest = read_json(manifest_path)
-            except (ValueError, OSError) as exc:
-                return _fail(
-                    "invalid_manifest",
-                    f"corrupt run manifest at {manifest_path}: {exc}",
-                    record=record,
-                    run_id=str(resolved_run),
-                )
-            metrics: dict[str, Any] = {}
+            status = str(manifest.get("status") or "")
+            failure = _run_status_failure(record, target, manifest, is_current=is_current)
+            if failure is not None:
+                return failure
+            if is_current and status == RunStatus.COMPLETED.value:
+                record = _reconcile_solved(store, project_id, target) or record
+            run_dir = project_dir / "runs" / target
             metrics_path = run_dir / "metrics.json"
+            metrics: dict[str, Any] = {}
             if metrics_path.is_file():
                 try:
                     metrics = read_json(metrics_path)
                 except (ValueError, OSError):
                     metrics = {}
-            status = str(manifest.get("status") or "")
-            if status == RunStatus.COMPLETED.value:
-                record = _reconcile_solved(store, project_id, str(resolved_run)) or record
-            return _ok(
+            return _ok_envelope(
                 record,
-                run_id=str(resolved_run),
+                run_id=target,
                 status=status,
+                is_current_run=is_current,
                 converged=manifest.get("converged"),
                 kpis=manifest.get("kpis") or {},
                 metrics=manifest.get("metrics") or {},
@@ -1242,7 +1357,7 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 },
                 artifacts={
                     "run_dir": str(run_dir),
-                    "manifest": str(manifest_path),
+                    "manifest": str(run_dir / "manifest.json"),
                     "metrics": str(metrics_path) if metrics_path.is_file() else None,
                     "plan": str(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else None,
                     "log": str(run_dir / "log.txt") if (run_dir / "log.txt").is_file() else None,
@@ -1265,23 +1380,39 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         record: ProjectRecord | None = None
         try:
             record = store.get_project(project_id)
-            resolved_run = run_id or record.last_run_id
-            if not resolved_run:
-                return _fail(
+            target = str(run_id or record.last_run_id or "")
+            if not target:
+                return _error_envelope(
                     "run_not_found",
                     f"project {project_id!r} has no completed run to visualize; call sim_run "
                     "or sim_sweep first.",
                     record=record,
                 )
             project_dir = store.project_dir(project_id)
+            is_current = target == (record.last_run_id or "")
+            manifest = _run_manifest(project_dir, target)
+            if manifest is None:
+                return _error_envelope(
+                    "run_not_found",
+                    f"run {target!r} has not produced a manifest yet; poll "
+                    f"sim_status(job_id=...) until it reaches COMPLETED.",
+                    record=record,
+                    run_id=target,
+                    is_current_run=is_current,
+                )
+            status = str(manifest.get("status") or "")
+            failure = _run_status_failure(record, target, manifest, is_current=is_current)
+            if failure is not None:
+                return failure
+
             from physim_mcp.viz.bundler import build_viz_bundle
             from physim_mcp.viz.daemon import ensure_viewer_daemon
 
             try:
-                bundle, snapshots = build_viz_bundle(project_dir, str(resolved_run))
+                bundle, snapshots = build_viz_bundle(project_dir, target)
             except FileNotFoundError as exc:
-                return _fail(
-                    "run_not_found", str(exc), record=record, run_id=str(resolved_run)
+                return _error_envelope(
+                    "run_not_found", str(exc), record=record, run_id=target
                 )
             try:
                 viewer = ensure_viewer_daemon(
@@ -1290,14 +1421,14 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                         port if port is not None else get_config().default_viewer_port
                     ),
                     project_id=project_id,
-                    run_id=str(resolved_run),
+                    run_id=target,
                 )
             except Exception as exc:
-                return _fail(
+                return _error_envelope(
                     "viewer_unavailable",
                     f"could not start the viewer daemon: {type(exc).__name__}: {exc}",
                     record=record,
-                    run_id=str(resolved_run),
+                    run_id=target,
                 )
             published = {
                 key: viewer.get(key)
@@ -1314,26 +1445,38 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
                 if key in viewer
             }
             fresh = store.get_project(project_id)
+            # Re-check against the latest record: a newer job may have launched
+            # while the bundle/viewer were being prepared.
+            is_current_now = target == (fresh.last_run_id or "")
             metadata = dict(fresh.metadata or {})
             metadata["viz"] = {
-                "run_id": str(resolved_run),
+                "run_id": target,
+                "status": status,
+                "is_current_run": is_current_now,
                 "bundle_path": str(project_dir / "viz" / "viz_bundle.json"),
                 "snapshots": [str(path) for path in snapshots],
                 "viewer": published,
                 "published_at": utcnow().isoformat(),
             }
             fresh.metadata = metadata
-            fresh.last_run_id = str(resolved_run)
-            if str(resolved_run) not in fresh.run_ids:
-                fresh.run_ids = [*fresh.run_ids, str(resolved_run)]
-            fresh.stage = WorkflowStage.VISUALIZED
+            if is_current_now:
+                if target not in fresh.run_ids:
+                    fresh.run_ids = [*fresh.run_ids, target]
+                if status == RunStatus.COMPLETED.value:
+                    fresh.stage = WorkflowStage.VISUALIZED
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(
+            return _ok_envelope(
                 saved,
                 viewer=published,
                 url=published.get("url"),
+                run_id=target,
+                status=status,
+                is_current_run=is_current_now,
+                stage_advanced=bool(
+                    is_current_now and status == RunStatus.COMPLETED.value
+                ),
                 bundle={
-                    "run_id": str(resolved_run),
+                    "run_id": target,
                     "status": bundle.status.value,
                     "meshes": sorted(bundle.meshes),
                     "fields": [field.name for field in bundle.fields],
@@ -1355,33 +1498,64 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
         record: ProjectRecord | None = None
         try:
             record = store.get_project(project_id)
-            resolved_run = run_id or record.last_run_id
-            if not resolved_run:
-                return _fail(
+            target = str(run_id or record.last_run_id or "")
+            if not target:
+                return _error_envelope(
                     "run_not_found",
                     f"project {project_id!r} has no completed run to export; call sim_run "
                     "or sim_sweep first.",
                     record=record,
                 )
             project_dir = store.project_dir(project_id)
+            is_current = target == (record.last_run_id or "")
+            manifest = _run_manifest(project_dir, target)
+            if manifest is None:
+                return _error_envelope(
+                    "run_not_found",
+                    f"run {target!r} has not produced a manifest yet; poll "
+                    f"sim_status(job_id=...) until it reaches COMPLETED.",
+                    record=record,
+                    run_id=target,
+                    is_current_run=is_current,
+                )
+            status = str(manifest.get("status") or "")
+            failure = _run_status_failure(record, target, manifest, is_current=is_current)
+            if failure is not None:
+                return failure
+
             from physim_mcp.viz.export_html import export_standalone_html
 
             try:
-                result = export_standalone_html(project_dir, str(resolved_run), max_size_mb)
+                result = export_standalone_html(project_dir, target, max_size_mb)
             except ValueError as exc:
-                return _fail(
-                    "invalid_export_request", str(exc), record=record, run_id=str(resolved_run)
+                return _error_envelope(
+                    "invalid_export_request", str(exc), record=record, run_id=target
                 )
             fresh = store.get_project(project_id)
+            is_current_now = target == (fresh.last_run_id or "")
             metadata = dict(fresh.metadata or {})
-            metadata["viz_html"] = _jsonable(result)
+            metadata["viz_html"] = {
+                **_jsonable(result),
+                "status": status,
+                "is_current_run": is_current_now,
+            }
             fresh.metadata = metadata
-            fresh.last_run_id = str(resolved_run)
-            if str(resolved_run) not in fresh.run_ids:
-                fresh.run_ids = [*fresh.run_ids, str(resolved_run)]
-            fresh.stage = WorkflowStage.VISUALIZED
+            if is_current_now:
+                if target not in fresh.run_ids:
+                    fresh.run_ids = [*fresh.run_ids, target]
+                if status == RunStatus.COMPLETED.value:
+                    fresh.stage = WorkflowStage.VISUALIZED
             saved = store.save_project(fresh, fresh.revision)
-            return _ok(saved, export=_jsonable(result))
+            return _ok_envelope(
+                saved,
+                run_id=target,
+                status=status,
+                is_current_run=is_current_now,
+                stage_advanced=bool(
+                    is_current_now and status == RunStatus.COMPLETED.value
+                ),
+                export=_jsonable(result),
+            )
         except Exception as exc:
             return _failure(exc, record)
 
@@ -1391,18 +1565,27 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
 def _reconcile_solved(
     store: WorkspaceStore, project_id: str, run_id: str
 ) -> ProjectRecord | None:
-    """Advance the project to SOLVED after a completed run (idempotent)."""
+    """Advance the project to SOLVED after its *current* run completed.
+
+    Only the run the project currently points at may advance the stage: a late
+    completion of an older job must never overwrite ``last_run_id`` or claim
+    that the latest (possibly cancelled) run was solved.
+    """
 
     def mutate(record: ProjectRecord) -> bool:
         changed = False
-        if record.stage < WorkflowStage.SOLVED:
-            record.stage = WorkflowStage.SOLVED
-            changed = True
         if run_id and run_id not in record.run_ids:
             record.run_ids = [*record.run_ids, run_id]
             changed = True
-        if run_id and record.last_run_id != run_id:
+        if run_id and record.last_run_id is None:
             record.last_run_id = run_id
+            changed = True
+        if (
+            run_id
+            and run_id == record.last_run_id
+            and record.stage < WorkflowStage.SOLVED
+        ):
+            record.stage = WorkflowStage.SOLVED
             changed = True
         return changed
 

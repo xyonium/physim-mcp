@@ -442,6 +442,23 @@ class WorkspaceStore:
                     updated.weak_form_hash = ""
                 if updated.symbolic is not None and updated.symbolic.spec_hash != new_spec_hash:
                     updated.symbolic = None
+                # ``symbolic_confirm`` applies accepted physics reductions and
+                # locks the new equations in one CAS write: a Gate A approval
+                # that carries the new spec *and* new weak-form hash is a fresh
+                # re-approval, not a stale one.  It must be backed by the new
+                # symbolic artifact, otherwise the equations would be unlocked.
+                if (
+                    updated.gate_a_approved
+                    and updated.weak_form_hash
+                    and updated.symbolic is not None
+                    and updated.symbolic.spec_hash == new_spec_hash
+                    and _approval_has_evidence(
+                        updated.gate_a_approval,
+                        {"spec_hash": new_spec_hash, "weak_form_hash": updated.weak_form_hash},
+                        ("spec_hash", "weak_form_hash"),
+                    )
+                ):
+                    fresh_gate_a = updated.gate_a_approval
                 self.invalidate_downstream(updated, WorkflowStage.DRAFT)
             else:
                 if weak_form_changed:

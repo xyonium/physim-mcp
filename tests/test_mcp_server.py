@@ -22,7 +22,9 @@ from typing import Any
 
 import pytest
 
+from physim_mcp.schemas.artifacts import WorkflowStage
 from physim_mcp.server.app import create_mcp_server
+from physim_mcp.store.workspace import ConflictError, WorkspaceStore
 
 EXPECTED_TOOLS = {
     "project_create",
@@ -203,7 +205,7 @@ async def _new_validated_project(mcp, name: str = "layered-1d") -> str:
     assert updated["ok"], updated
     validated = await _call(mcp, "spec_validate", {"project_id": project_id})
     assert validated["ok"], validated
-    assert validated["stage"] == "spec_ready"
+    assert validated["stage"] == "SPEC_READY"
     return project_id
 
 
@@ -218,7 +220,7 @@ async def _approve_gate_a(mcp, project_id: str, *, reductions: list[str] | None 
         arguments["accepted_reductions"] = reductions
     confirmed = await _call(mcp, "symbolic_confirm", arguments)
     assert confirmed["ok"], confirmed
-    assert confirmed["stage"] == "equation_confirmed"
+    assert confirmed["stage"] == "EQUATION_CONFIRMED"
     return confirmed
 
 
@@ -240,8 +242,24 @@ async def _approve_gate_b(mcp, project_id: str, *, mesh_size: float = 2.5e-4) ->
         },
     )
     assert confirmed["ok"], confirmed
-    assert confirmed["stage"] == "ready_to_solve"
+    assert confirmed["stage"] == "READY_TO_SOLVE"
     return confirmed
+
+
+async def _wait_for_terminal(mcp, job_id: str, *, timeout: float = 180.0) -> dict[str, Any]:
+    """Poll ``sim_status`` until the detached job reaches a terminal status."""
+    deadline = time.monotonic() + timeout
+    polled: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        polled = await _call(mcp, "sim_status", {"job_id": job_id})
+        status = str(polled["job"]["status"])
+        if status in {"COMPLETED", "FAILED", "PARTIAL", "CANCELLED"}:
+            return polled
+        await asyncio.sleep(0.25)
+    raise AssertionError(
+        f"job {job_id!r} did not finish within {timeout:.0f}s: "
+        + json.dumps(polled.get("job"), indent=2)
+    )
 
 
 def _project_json(workspace_root: Path, project_id: str) -> dict[str, Any]:
@@ -267,7 +285,7 @@ async def test_project_spec_symbolic_tools_and_clean_errors(tmp_path):
     project_id = await _new_validated_project(mcp)
 
     fetched = await _call(mcp, "project_get", {"project_id": project_id})
-    assert fetched["ok"] and fetched["stage"] == "spec_ready"
+    assert fetched["ok"] and fetched["stage"] == "SPEC_READY"
     assert fetched["hashes"]["spec_hash"]
     assert fetched["gates"]["a"]["approved"] is False
 
@@ -290,7 +308,7 @@ async def test_project_spec_symbolic_tools_and_clean_errors(tmp_path):
 
     analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
     assert analyzed["ok"], analyzed
-    assert analyzed["stage"] == "equation_review"
+    assert analyzed["stage"] == "EQUATION_REVIEW"
     symbolic_dir = tmp_path / project_id / "symbolic"
     assert (symbolic_dir / "equations.json").is_file()
     assert (symbolic_dir / "weak_form.py").is_file()
@@ -330,7 +348,7 @@ async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
         mutated = await _call(
             mcp, "spec_update", {"project_id": project_id, "patch": {"default_zero_flux": True}}
         )
-        assert mutated["ok"] and mutated["stage"] == "draft"
+        assert mutated["ok"] and mutated["stage"] == "DRAFT"
         assert mutated["gates"]["a"]["approved"] is False
         assert mutated["gates"]["b"]["approved"] is False
 
@@ -345,7 +363,7 @@ async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
             "geometry_build",
             {"project_id": project_id, "mode": "gmsh_native", "payload": dict(NATIVE_1D)},
         )
-        assert rebuilt["ok"] and rebuilt["stage"] == "geometry_ready"
+        assert rebuilt["ok"] and rebuilt["stage"] == "GEOMETRY_READY"
         assert rebuilt["gates"]["b"]["approved"] is False
 
         stale_b = await _call(mcp, "sim_run", {"project_id": project_id})
@@ -353,7 +371,7 @@ async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
         assert stale_b["code"] == "gate_b_required"
 
         meshed = await _call(mcp, "mesh_generate", {"project_id": project_id, "mesh_size": 2.5e-4})
-        assert meshed["ok"] and meshed["stage"] == "mesh_bc_review"
+        assert meshed["ok"] and meshed["stage"] == "MESH_BC_REVIEW"
         unapproved_b = await _call(mcp, "sim_run", {"project_id": project_id})
         assert unapproved_b["ok"] is False
         assert unapproved_b["code"] == "gate_b_required"
@@ -375,7 +393,7 @@ async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
             mcp, "weak_form_override", {"project_id": project_id, "source": GOOD_OVERRIDE}
         )
         assert override["ok"], override
-        assert override["stage"] == "equation_review"
+        assert override["stage"] == "EQUATION_REVIEW"
         assert override["gates"]["a"]["approved"] is False
         record = _project_json(tmp_path, project_id)
         assert record["weak_form_override"] is True
@@ -400,7 +418,7 @@ async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
             {"project_id": project_id, "note": "User explicitly approved the custom UFL."},
         )
         assert reconfirmed["ok"], reconfirmed
-        assert reconfirmed["stage"] == "equation_confirmed"
+        assert reconfirmed["stage"] == "EQUATION_CONFIRMED"
         assert reconfirmed["gates"]["a"]["custom_unverified"] is True
         # Gate B was cleared by the override and must be re-approved.
         still_stale_b = await _call(mcp, "sim_run", {"project_id": project_id})
@@ -442,7 +460,7 @@ async def test_accepted_physics_reductions_and_step_sweep_rejection(tmp_path):
             },
         )
         assert confirmed["ok"], confirmed
-        assert confirmed["stage"] == "equation_confirmed"
+        assert confirmed["stage"] == "EQUATION_CONFIRMED"
         assert confirmed["gates"]["a"]["accepted_reductions"] == ["isothermal", "steady_state"]
         reduced_hash = confirmed["hashes"]["weak_form_hash"]
         assert reduced_hash and reduced_hash != original_hash
@@ -500,7 +518,7 @@ async def test_accepted_physics_reductions_and_step_sweep_rejection(tmp_path):
             mcp, "geometry_import", {"project_id": project_id, "source_path": str(step_path)}
         )
         assert imported["ok"], imported
-        assert imported["stage"] == "geometry_ready"
+        assert imported["stage"] == "GEOMETRY_READY"
         assert imported["geometry"]["source_kind"] == "step"
         assert imported["geometry"]["sweep_eligibility"]["geometry_parametric"] is False
 
@@ -569,17 +587,9 @@ async def test_sim_run_status_and_results_round_trip(tmp_path):
         assert launched["job"]["status"] in {"RUNNING", "COMPLETED"}
         assert launched["job"]["pid"]
 
-        deadline = time.monotonic() + 180.0
-        polled: dict[str, Any] = {}
-        status = ""
-        while time.monotonic() < deadline:
-            polled = await _call(mcp, "sim_status", {"job_id": job_id})
-            status = str(polled["job"]["status"])
-            if status in {"COMPLETED", "FAILED", "PARTIAL", "CANCELLED"}:
-                break
-            await asyncio.sleep(0.25)
-        assert status == "COMPLETED", json.dumps(polled.get("job"), indent=2)
-        assert polled["stage"] == "solved"
+        polled = await _wait_for_terminal(mcp, job_id)
+        assert polled["job"]["status"] == "COMPLETED"
+        assert polled["stage"] == "SOLVED"
         job_id = None  # terminal: nothing left to cancel
 
         results = await _call(mcp, "sim_results", {"project_id": project_id})
@@ -593,7 +603,7 @@ async def test_sim_run_status_and_results_round_trip(tmp_path):
 
         published = await _call(mcp, "viz_publish", {"project_id": project_id})
         assert published["ok"], published
-        assert published["stage"] == "visualized"
+        assert published["stage"] == "VISUALIZED"
         assert str(published["url"]).startswith("http://127.0.0.1:")
         bundle_path = tmp_path / project_id / "viz" / "viz_bundle.json"
         assert bundle_path.is_file()
@@ -614,6 +624,235 @@ async def test_sim_run_status_and_results_round_trip(tmp_path):
         from physim_mcp.viz.daemon import stop_viewer_daemon
 
         stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Gate A reduction atomicity + rollback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_symbolic_confirm_reductions_is_single_cas_and_rolls_back(
+    tmp_path, monkeypatch
+):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+    assert analyzed["ok"], analyzed
+
+    symbolic_dir = tmp_path / project_id / "symbolic"
+    artifacts = {
+        path: path.read_bytes()
+        for path in (
+            symbolic_dir / "weak_form.py",
+            symbolic_dir / "equations.json",
+            symbolic_dir / "report.md",
+        )
+    }
+    revision_before = _project_json(tmp_path, project_id)["revision"]
+    real_save = WorkspaceStore.save_project
+    attempts = {"reductions": 0}
+
+    def failing_save(self, record, expected_revision):
+        if record.spec.accepted_reductions:
+            attempts["reductions"] += 1
+            raise ConflictError(
+                "simulated concurrent spec update", project_id=record.project_id
+            )
+        return real_save(self, record, expected_revision)
+
+    monkeypatch.setattr(WorkspaceStore, "save_project", failing_save)
+    failed = await _call(
+        mcp,
+        "symbolic_confirm",
+        {
+            "project_id": project_id,
+            "note": "User accepted the isothermal and steady-state reductions.",
+            "accepted_reductions": ["isothermal", "steady_state"],
+        },
+    )
+    assert failed["ok"] is False, failed
+    assert failed["code"] == "revision_conflict"
+    assert attempts["reductions"] == 1  # exactly one CAS attempt for the reduction save
+
+    unchanged = _project_json(tmp_path, project_id)
+    assert unchanged["revision"] == revision_before
+    assert unchanged["spec"]["accepted_reductions"] == []
+    assert unchanged["stage"] == int(WorkflowStage.EQUATION_REVIEW)
+    for path, payload in artifacts.items():
+        assert path.read_bytes() == payload, f"{path} was not rolled back"
+
+    monkeypatch.setattr(WorkspaceStore, "save_project", real_save)
+    confirmed = await _call(
+        mcp,
+        "symbolic_confirm",
+        {
+            "project_id": project_id,
+            "note": "User accepted the isothermal and steady-state reductions.",
+            "accepted_reductions": ["isothermal", "steady_state"],
+        },
+    )
+    assert confirmed["ok"], confirmed
+    saved = _project_json(tmp_path, project_id)
+    assert saved["revision"] == revision_before + 1  # one CAS save in total
+    assert saved["stage"] == int(WorkflowStage.EQUATION_CONFIRMED)
+    assert saved["spec"]["accepted_reductions"] == ["isothermal", "steady_state"]
+    assert saved["spec"]["is_steady"] is True
+    assert saved["gate_a_approved"] is True
+    assert saved["gate_a_approval"]["spec_hash"] == saved["spec_hash"]
+    assert saved["gate_a_approval"]["weak_form_hash"] == saved["weak_form_hash"]
+    assert saved["symbolic"]["spec_hash"] == saved["spec_hash"]
+    assert saved["symbolic"]["weak_form_hash"] == saved["weak_form_hash"]
+    assert (symbolic_dir / "weak_form.py").read_bytes() != artifacts[
+        symbolic_dir / "weak_form.py"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# A cancelled latest run must never be reported as solved/visualized
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sweep_is_not_reported_as_solved_or_visualized(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    sweep_job_id: str | None = None
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+
+        run = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert run["ok"], run
+        historical_run = run["job"]["run_id"]
+        finished = await _wait_for_terminal(mcp, run["job"]["job_id"])
+        assert finished["job"]["status"] == "COMPLETED"
+        assert finished["stage"] == "SOLVED"
+
+        sweep = await _call(
+            mcp,
+            "sim_sweep",
+            {
+                "project_id": project_id,
+                "sweep_envelope": {
+                    "mode": "grid_1d",
+                    "parameters": {
+                        "D_A": [1e-9, 1.1e-9, 1.2e-9, 1.3e-9, 1.4e-9, 1.5e-9]
+                    },
+                    "max_points": 8,
+                },
+            },
+        )
+        assert sweep["ok"], sweep
+        assert sweep["stage"] == "READY_TO_SOLVE"
+        sweep_job_id = sweep["job"]["job_id"]
+        cancelled_run = sweep["job"]["run_id"]
+        assert cancelled_run != historical_run
+        record = _project_json(tmp_path, project_id)
+        assert record["last_run_id"] == cancelled_run
+        assert record["metadata"]["last_job_id"] == sweep_job_id
+
+        cancelled = await _call(mcp, "sim_cancel", {"job_id": sweep_job_id})
+        assert cancelled["ok"], cancelled
+        assert cancelled["job"]["status"] == "CANCELLED"
+
+        results = await _call(mcp, "sim_results", {"project_id": project_id})
+        assert results["ok"] is False, results
+        assert results["code"] == "run_cancelled"
+        assert results["run_id"] == cancelled_run
+
+        record = _project_json(tmp_path, project_id)
+        assert record["stage"] == int(WorkflowStage.READY_TO_SOLVE)
+        assert record["last_run_id"] == cancelled_run
+
+        published = await _call(mcp, "viz_publish", {"project_id": project_id})
+        assert published["ok"] is False, published
+        assert published["code"] == "run_cancelled"
+
+        exported = await _call(mcp, "viz_export_html", {"project_id": project_id})
+        assert exported["ok"] is False, exported
+        assert exported["code"] == "run_cancelled"
+        record = _project_json(tmp_path, project_id)
+        assert record["stage"] == int(WorkflowStage.READY_TO_SOLVE)
+
+        # An explicitly requested historical COMPLETED run stays readable, but
+        # must not overwrite last_run_id nor advance the project stage.
+        historical = await _call(
+            mcp, "sim_results", {"project_id": project_id, "run_id": historical_run}
+        )
+        assert historical["ok"], historical
+        assert historical["status"] == "COMPLETED"
+        assert historical["is_current_run"] is False
+        assert (
+            _project_json(tmp_path, project_id)["stage"]
+            == int(WorkflowStage.READY_TO_SOLVE)
+        )
+
+        historical_viz = await _call(
+            mcp, "viz_publish", {"project_id": project_id, "run_id": historical_run}
+        )
+        assert historical_viz["ok"], historical_viz
+        assert historical_viz["is_current_run"] is False
+        assert historical_viz["stage_advanced"] is False
+        record = _project_json(tmp_path, project_id)
+        assert record["stage"] == int(WorkflowStage.READY_TO_SOLVE)
+        assert record["last_run_id"] == cancelled_run
+    finally:
+        if sweep_job_id is not None:
+            from physim_mcp.runtime.worker import cancel_job
+
+            try:
+                cancel_job(tmp_path, sweep_job_id)
+            except Exception:
+                pass
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Uniform response envelope
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_response_envelope_is_uniform_across_success_and_errors(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    empty_hashes = {
+        "spec_hash": None,
+        "weak_form_hash": None,
+        "geometry_hash": None,
+        "mesh_hash": None,
+    }
+
+    listed = await _call(mcp, "project_list")
+    assert listed["ok"] is True
+    assert listed["stage"] is None
+    assert listed["hashes"] == empty_hashes
+    assert listed["gates"]["a"]["approved"] is False
+
+    missing_project = await _call(mcp, "project_get", {"project_id": "missing-one"})
+    assert missing_project["ok"] is False
+    assert missing_project["code"] == "project_not_found"
+    assert missing_project["stage"] is None
+    assert missing_project["hashes"] == empty_hashes
+
+    missing_job = await _call(mcp, "sim_status", {"job_id": "missing-job"})
+    assert missing_job["ok"] is False
+    assert missing_job["code"] == "job_not_found"
+    assert missing_job["stage"] is None
+    assert missing_job["hashes"] == empty_hashes
+
+    created = await _call(
+        mcp, "project_create", {"name": "envelope", "dimension": 1}
+    )
+    assert created["ok"] is True
+    assert created["stage"] == "DRAFT"
+    assert created["stage_label"] == "draft"
+    assert created["hashes"]["spec_hash"]
+    assert set(created["hashes"]) == set(empty_hashes)
+    for key in ("ok", "stage", "hashes", "gates", "project_id", "revision"):
+        assert key in created
 
 
 # ---------------------------------------------------------------------------

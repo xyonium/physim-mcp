@@ -45,6 +45,7 @@ from physim_mcp.store.workspace import WorkspaceStore, write_json_atomic
 __all__ = [
     "GateError",
     "build_symbolic_artifacts",
+    "coerce_sweep_envelope",
     "confirm_gate_a",
     "confirm_gate_b",
     "normalise_reductions",
@@ -481,24 +482,43 @@ def persist_symbolic_artifacts(
 # ---------------------------------------------------------------------------
 # Gate A — equation confirmation
 # ---------------------------------------------------------------------------
-def _apply_physics_reductions(
-    store: WorkspaceStore,
-    record: ProjectRecord,
-    reductions: Sequence[str] | None,
-) -> ProjectRecord:
-    """Persist accepted physics toggles (and ``steady_state`` ⇒ ``is_steady``)."""
+def _prospective_reduced_spec(
+    spec: ProjectSpec, reductions: Sequence[str] | None
+) -> ProjectSpec:
+    """Return ``spec`` with accepted physics reductions applied (or unchanged)."""
     if reductions is None:
-        return record
+        return spec
     normalised = normalise_reductions(reductions)
     patch: dict[str, Any] = {"accepted_reductions": normalised}
     if "steady_state" in normalised:
         patch["is_steady"] = True
-    prospective = ProjectSpec.model_validate(
-        {**record.spec.model_dump(mode="json"), **patch}
-    )
-    if hash_canonical(prospective) == hash_canonical(record.spec):
-        return record
-    return store.update_spec(record.project_id, patch, expected_revision=record.revision)
+    return ProjectSpec.model_validate({**spec.model_dump(mode="json"), **patch})
+
+
+_ARTIFACT_FILENAMES = (WEAK_FORM_FILENAME, EQUATIONS_FILENAME, REPORT_FILENAME)
+
+
+def _snapshot_symbolic_files(project_dir: str | Path) -> dict[Path, bytes | None]:
+    """Capture the current symbolic artifacts so a failed CAS can restore them."""
+    directory = Path(project_dir).expanduser().resolve() / SYMBOLIC_DIRNAME
+    snapshot: dict[Path, bytes | None] = {}
+    for name in _ARTIFACT_FILENAMES:
+        path = directory / name
+        snapshot[path] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def _restore_symbolic_files(snapshot: Mapping[Path, bytes | None]) -> None:
+    """Best-effort restore of the pre-confirmation symbolic artifacts."""
+    for path, payload in snapshot.items():
+        try:
+            if payload is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+        except OSError:  # pragma: no cover - rollback is best effort
+            pass
 
 
 def _verify_weak_form_file(record: ProjectRecord, project_dir: Path) -> Path:
@@ -540,18 +560,21 @@ async def confirm_gate_a(
     ctx: Any = None,
     user: str = "",
 ) -> ProjectRecord:
-    """Record Gate A in one atomic save, applying accepted physics reductions.
+    """Record Gate A in **one** CAS save, applying accepted physics reductions.
 
     Steps (all fail-closed):
 
     1. require a non-empty user-confirmation ``note``;
     2. re-validate the current spec (structural + Pint);
     3. require an existing, hash-matching ``symbolic/weak_form.py``;
-    4. optionally apply ``accepted_reductions`` to the spec and regenerate the
-       weak form + symbolic artifacts (skipped for a custom override);
+    4. build the prospective reduced spec *and* its symbolic/weak-form
+       artifacts in memory (skipped for a custom override);
     5. optionally ask the MCP client for out-of-band confirmation;
-    6. lock ``(spec_hash, weak_form_hash, note)`` into the Gate A approval and
-       set the stage to ``EQUATION_CONFIRMED``.
+    6. snapshot the current ``symbolic/`` artifacts, write the new ones, and
+       persist spec + symbolic artifact + hashes + approval + stage together
+       through one revision-checked :meth:`WorkspaceStore.save_project` call;
+    7. restore the previous ``symbolic/`` artifacts if that save fails, so a
+       CAS conflict can never leave the disk inconsistent with ``project.json``.
     """
     cleaned_note = (note or "").strip()
     if not cleaned_note:
@@ -562,6 +585,7 @@ async def confirm_gate_a(
             gate="A",
         )
     record = store.get_project(project_id)
+    expected_revision = record.revision
     project_dir = store.project_dir(project_id)
 
     from physim_mcp.symbolic.pint_checker import validate_spec
@@ -575,7 +599,7 @@ async def confirm_gate_a(
             gate="A",
             issues=issues,
         )
-    _verify_weak_form_file(record, project_dir)
+    weak_form = _verify_weak_form_file(record, project_dir)
 
     reductions = None if accepted_reductions is None else normalise_reductions(accepted_reductions)
     if reductions == []:
@@ -601,43 +625,72 @@ async def confirm_gate_a(
             gate="A",
         )
 
-    if reductions is not None:
-        updated = _apply_physics_reductions(store, record, reductions)
-        if updated.revision != record.revision:
-            # The spec changed: update_spec rewound the workflow and dropped the
-            # old weak form. Regenerate artifacts for the reduced spec.
-            artifact, source, digest = build_symbolic_artifacts(
-                project_dir, updated.spec, accepted_reductions=updated.spec.accepted_reductions
-            )
-            persist_symbolic_artifacts(project_dir, updated.spec, artifact, source, digest)
-            updated.symbolic = artifact
-            updated.weak_form_hash = digest
-            updated.weak_form_override = False
-            record = updated
-        else:
-            record = updated
+    prospective_spec = _prospective_reduced_spec(record.spec, reductions)
+    prospective_spec_hash = hash_canonical(prospective_spec)
+    # Mirror ``save_project``'s own "spec changed" definition (it also treats a
+    # tampered recorded hash as a change).
+    baseline_hash = record.spec_hash or _live_spec_hash(record)
+    spec_changed = prospective_spec_hash != baseline_hash
+    symbolic = record.symbolic
+    weak_form_hash = record.weak_form_hash
+    generated_source: str | None = None
+    if reductions is not None and spec_changed:
+        # Build the reduced equations in memory first: nothing is written until
+        # the single CAS save, and a failure rolls the artifacts back.
+        artifact, source, digest = build_symbolic_artifacts(
+            project_dir,
+            prospective_spec,
+            accepted_reductions=prospective_spec.accepted_reductions,
+        )
+        symbolic = artifact
+        weak_form_hash = digest
+        generated_source = source
+    if symbolic is None:
+        symbolic = SymbolicArtifact()
+    symbolic.spec_hash = prospective_spec_hash
+    symbolic.weak_form_hash = weak_form_hash
+    if symbolic.weak_form_source_path is None:
+        symbolic.weak_form_source_path = weak_form
 
     approval = GateApproval(
         gate="A",
         approved=True,
         note=cleaned_note,
         approved_at=utcnow(),
-        spec_hash=_live_spec_hash(record),
-        weak_form_hash=record.weak_form_hash,
-        accepted_reductions=list(record.spec.accepted_reductions),
-        custom_unverified=bool(record.weak_form_override),
+        spec_hash=prospective_spec_hash,
+        weak_form_hash=weak_form_hash,
+        accepted_reductions=list(prospective_spec.accepted_reductions),
+        custom_unverified=bool(record.weak_form_override) and generated_source is None,
         user=user,
     )
+    record.spec = prospective_spec
+    record.symbolic = symbolic
+    record.weak_form_hash = weak_form_hash
+    if generated_source is not None:
+        record.weak_form_override = False
     record.gate_a_approved = True
     record.gate_a_approval = approval
     record.stage = WorkflowStage.EQUATION_CONFIRMED
-    return store.save_project(record, expected_revision=record.revision)
+
+    snapshot = _snapshot_symbolic_files(project_dir)
+    committed = False
+    try:
+        if generated_source is not None:
+            persist_symbolic_artifacts(
+                project_dir, prospective_spec, symbolic, generated_source, weak_form_hash
+            )
+        saved = store.save_project(record, expected_revision=expected_revision)
+        committed = True
+        return saved
+    finally:
+        if not committed:
+            _restore_symbolic_files(snapshot)
 
 
 # ---------------------------------------------------------------------------
 # Gate B — geometry/mesh/BC confirmation
 # ---------------------------------------------------------------------------
-def _coerce_sweep_envelope(payload: Any) -> SweepEnvelopeSpec:
+def coerce_sweep_envelope(payload: Any) -> SweepEnvelopeSpec:
     if isinstance(payload, SweepEnvelopeSpec):
         return payload
     if not isinstance(payload, Mapping):
@@ -718,7 +771,7 @@ async def confirm_gate_b(
             details={"msh_path": str(msh_path) if msh_path is not None else None},
         )
 
-    envelope = _coerce_sweep_envelope(sweep_envelope) if sweep_envelope is not None else None
+    envelope = coerce_sweep_envelope(sweep_envelope) if sweep_envelope is not None else None
 
     accepted = await try_elicit_confirmation(
         ctx,
