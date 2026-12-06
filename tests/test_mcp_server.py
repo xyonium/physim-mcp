@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from physim_mcp.schemas.artifacts import WorkflowStage
+from physim_mcp.schemas.artifacts import RunStatus, WorkflowStage
 from physim_mcp.server.app import create_mcp_server
 from physim_mcp.store.workspace import ConflictError, WorkspaceStore
 
@@ -752,6 +752,16 @@ async def test_cancelled_sweep_is_not_reported_as_solved_or_visualized(tmp_path)
         assert record["last_run_id"] == cancelled_run
         assert record["metadata"]["last_job_id"] == sweep_job_id
 
+        # The sweep has not produced a manifest yet: this is an in-flight run,
+        # not a missing one.
+        in_flight = await _call(mcp, "sim_results", {"project_id": project_id})
+        assert in_flight["ok"] is False, in_flight
+        assert in_flight["code"] == "run_in_progress"
+        assert in_flight["run_id"] == cancelled_run
+        in_flight_viz = await _call(mcp, "viz_publish", {"project_id": project_id})
+        assert in_flight_viz["ok"] is False, in_flight_viz
+        assert in_flight_viz["code"] == "run_in_progress"
+
         cancelled = await _call(mcp, "sim_cancel", {"job_id": sweep_job_id})
         assert cancelled["ok"], cancelled
         assert cancelled["job"]["status"] == "CANCELLED"
@@ -808,6 +818,96 @@ async def test_cancelled_sweep_is_not_reported_as_solved_or_visualized(tmp_path)
         from physim_mcp.viz.daemon import stop_viewer_daemon
 
         stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Late older-worker completion must not overwrite the current run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_late_older_worker_completion_does_not_overwrite_current_run(tmp_path):
+    from physim_mcp.runtime.worker import _record_project_outcome
+
+    store = WorkspaceStore(tmp_path)
+    record = store.create_project("late-completion", dimension=1)
+    record.last_run_id = "newer-run"
+    record.run_ids = ["newer-run"]
+    record.active_jobs = ["old-job", "new-job"]
+    record.stage = WorkflowStage.READY_TO_SOLVE
+    saved = store.save_project(record, record.revision)
+
+    # The older job finishes after a newer run became the current one.
+    late = _record_project_outcome(
+        tmp_path, saved.project_id, "old-job", "older-run", RunStatus.COMPLETED
+    )
+    assert late is not None
+    assert late.last_run_id == "newer-run"
+    assert late.stage is WorkflowStage.READY_TO_SOLVE  # not SOLVED
+    assert "older-run" in late.run_ids
+    assert "old-job" not in late.active_jobs
+
+    # The actual current run still advances to SOLVED when it completes.
+    final = _record_project_outcome(
+        tmp_path, saved.project_id, "new-job", "newer-run", RunStatus.COMPLETED
+    )
+    assert final is not None
+    assert final.last_run_id == "newer-run"
+    assert final.stage is WorkflowStage.SOLVED
+    assert final.run_ids.count("newer-run") == 1
+
+
+# ---------------------------------------------------------------------------
+# Gate A rollback must not clobber a concurrent winner's artifacts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_symbolic_confirm_rollback_preserves_concurrent_winner_artifacts(
+    tmp_path, monkeypatch
+):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+    assert analyzed["ok"], analyzed
+
+    symbolic_dir = tmp_path / project_id / "symbolic"
+    weak_form = symbolic_dir / "weak_form.py"
+    equations = symbolic_dir / "equations.json"
+    report = symbolic_dir / "report.md"
+    before_equations = equations.read_bytes()
+    before_report = report.read_bytes()
+    winner_bytes = b"# concurrent winner: symbolic_confirm from another session\n"
+
+    real_save = WorkspaceStore.save_project
+
+    def conflicting_save(self, record, expected_revision):
+        if record.spec.accepted_reductions:
+            # Another session commits its own weak form before our CAS fails.
+            weak_form.write_bytes(winner_bytes)
+            raise ConflictError(
+                "simulated concurrent winner", project_id=record.project_id
+            )
+        return real_save(self, record, expected_revision)
+
+    monkeypatch.setattr(WorkspaceStore, "save_project", conflicting_save)
+    failed = await _call(
+        mcp,
+        "symbolic_confirm",
+        {
+            "project_id": project_id,
+            "note": "User accepted the isothermal and steady-state reductions.",
+            "accepted_reductions": ["isothermal", "steady_state"],
+        },
+    )
+    assert failed["ok"] is False, failed
+    assert failed["code"] == "revision_conflict"
+    # The winner's weak form must survive; our stale pre-call bytes must not
+    # replace it.
+    assert weak_form.read_bytes() == winner_bytes
+    # Files we wrote and nobody else replaced are still rolled back.
+    assert equations.read_bytes() == before_equations
+    assert report.read_bytes() == before_report
 
 
 # ---------------------------------------------------------------------------

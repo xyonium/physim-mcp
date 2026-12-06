@@ -38,9 +38,9 @@ from physim_mcp.schemas.artifacts import (
     WorkflowStage,
     utcnow,
 )
-from physim_mcp.schemas.expr import hash_canonical
+from physim_mcp.schemas.expr import hash_canonical, json_default
 from physim_mcp.schemas.spec import ProjectSpec, SweepEnvelopeSpec, ValidationIssue
-from physim_mcp.store.workspace import WorkspaceStore, write_json_atomic
+from physim_mcp.store.workspace import WorkspaceStore
 
 __all__ = [
     "GateError",
@@ -113,21 +113,20 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def _write_text_atomic(path: Path, text: str) -> Path:
-    """Durably replace ``path`` with ``text`` (never a partial module)."""
+def _write_bytes_atomic(path: Path, data: bytes) -> Path:
+    """Durably replace ``path`` with ``data`` (never a partial module)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=str(path.parent),
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             temporary_name = handle.name
-            handle.write(text)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary_name, 0o644)
@@ -140,6 +139,18 @@ def _write_text_atomic(path: Path, text: str) -> Path:
             except FileNotFoundError:  # pragma: no cover - already gone
                 pass
     return path
+
+
+def _json_bytes(payload: Mapping[str, Any]) -> bytes:
+    """The exact bytes ``WorkspaceStore.write_json_atomic`` writes for ``payload``."""
+    text = json.dumps(
+        dict(payload),
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=json_default,
+    )
+    return (text + "\n").encode("utf-8")
 
 
 def _live_spec_hash(record: ProjectRecord) -> str:
@@ -469,13 +480,30 @@ def persist_symbolic_artifacts(
     artifact: SymbolicArtifact,
     source: str,
     digest: str,
+    *,
+    written: dict[Path, bytes] | None = None,
 ) -> Path:
-    """Write ``symbolic/weak_form.py``, ``equations.json`` and ``report.md``."""
+    """Write ``symbolic/weak_form.py``, ``equations.json`` and ``report.md``.
+
+    When ``written`` is supplied it is filled with the exact bytes this call
+    writes (in write order), so a failed CAS can roll back *only* files this
+    call actually produced and leave a concurrent winner's artifacts intact.
+    """
     directory = symbolic_dir(project_dir)
-    weak_form = _write_text_atomic(directory / WEAK_FORM_FILENAME, source)
-    payload = _expected_equations_payload(spec, artifact, digest)
-    write_json_atomic(directory / EQUATIONS_FILENAME, payload)
-    _write_text_atomic(directory / REPORT_FILENAME, _render_report(spec, artifact, digest))
+    equations_payload = _expected_equations_payload(spec, artifact, digest)
+    artifacts = (
+        (directory / WEAK_FORM_FILENAME, source.encode("utf-8")),
+        (directory / EQUATIONS_FILENAME, _json_bytes(equations_payload)),
+        (
+            directory / REPORT_FILENAME,
+            _render_report(spec, artifact, digest).encode("utf-8"),
+        ),
+    )
+    weak_form = artifacts[0][0]
+    for path, data in artifacts:
+        _write_bytes_atomic(path, data)
+        if written is not None:
+            written[path] = data
     return weak_form
 
 
@@ -508,15 +536,72 @@ def _snapshot_symbolic_files(project_dir: str | Path) -> dict[Path, bytes | None
     return snapshot
 
 
-def _restore_symbolic_files(snapshot: Mapping[Path, bytes | None]) -> None:
-    """Best-effort restore of the pre-confirmation symbolic artifacts."""
-    for path, payload in snapshot.items():
+def _restore_symbolic_snapshot(
+    before: Mapping[Path, bytes | None],
+    written: Mapping[Path, bytes],
+    *,
+    store: WorkspaceStore | None = None,
+    project_id: str = "",
+    expected_revision: int | None = None,
+    before_weak_form_hash: str = "",
+) -> None:
+    """Roll back only the symbolic files this call wrote and still owns.
+
+    A concurrent writer may commit new artifacts (and a new ``weak_form_hash``)
+    between our write and our failed CAS. Blindly restoring the pre-call bytes
+    would then clobber that winner. Rules:
+
+    * if ``project.json`` now records a ``weak_form_hash`` that matches the
+      current ``symbolic/weak_form.py`` and it is not the pre-call hash (or the
+      project revision moved past ``expected_revision``), a concurrent winner
+      owns the symbolic artifacts: restore nothing;
+    * otherwise restore a file only when its current bytes are exactly what
+      this call wrote (or, for a file this call did not reach, exactly the
+      pre-call bytes); never overwrite a file whose bytes differ.
+    """
+    on_disk: ProjectRecord | None = None
+    if store is not None:
         try:
-            if payload is None:
+            on_disk = store.get_project(project_id)
+        except Exception:  # pragma: no cover - rollback is best effort
+            on_disk = None
+
+    weak_form = next((path for path in before if path.name == WEAK_FORM_FILENAME), None)
+    if on_disk is not None and on_disk.weak_form_hash and weak_form is not None:
+        try:
+            current_hash = sha256_file(weak_form) if weak_form.is_file() else ""
+        except OSError:  # pragma: no cover - defensive
+            current_hash = ""
+        if current_hash and current_hash == on_disk.weak_form_hash:
+            revision_moved = (
+                expected_revision is not None and on_disk.revision != expected_revision
+            )
+            if revision_moved or on_disk.weak_form_hash != before_weak_form_hash:
+                # A concurrent winner committed a different weak form: its
+                # symbolic artifacts are authoritative, so touch nothing.
+                return
+
+    for path, before_bytes in before.items():
+        try:
+            if not path.is_file():
+                # A concurrent actor removed/replaced it; never resurrect stale bytes.
+                continue
+            current = path.read_bytes()
+        except OSError:  # pragma: no cover - defensive
+            continue
+        ours = written.get(path)
+        if ours is not None:
+            if current != ours:
+                # Someone replaced the file after we wrote it: keep their bytes.
+                continue
+        elif current != before_bytes:
+            # This call never recorded writing the file and it changed anyway.
+            continue
+        try:
+            if before_bytes is None:
                 path.unlink(missing_ok=True)
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(payload)
+                _write_bytes_atomic(path, before_bytes)
         except OSError:  # pragma: no cover - rollback is best effort
             pass
 
@@ -600,6 +685,7 @@ async def confirm_gate_a(
             issues=issues,
         )
     weak_form = _verify_weak_form_file(record, project_dir)
+    before_weak_form_hash = record.weak_form_hash
 
     reductions = None if accepted_reductions is None else normalise_reductions(accepted_reductions)
     if reductions == []:
@@ -673,18 +759,31 @@ async def confirm_gate_a(
     record.stage = WorkflowStage.EQUATION_CONFIRMED
 
     snapshot = _snapshot_symbolic_files(project_dir)
+    written: dict[Path, bytes] = {}
     committed = False
     try:
         if generated_source is not None:
             persist_symbolic_artifacts(
-                project_dir, prospective_spec, symbolic, generated_source, weak_form_hash
+                project_dir,
+                prospective_spec,
+                symbolic,
+                generated_source,
+                weak_form_hash,
+                written=written,
             )
         saved = store.save_project(record, expected_revision=expected_revision)
         committed = True
         return saved
     finally:
         if not committed:
-            _restore_symbolic_files(snapshot)
+            _restore_symbolic_snapshot(
+                snapshot,
+                written,
+                store=store,
+                project_id=project_id,
+                expected_revision=expected_revision,
+                before_weak_form_hash=before_weak_form_hash,
+            )
 
 
 # ---------------------------------------------------------------------------

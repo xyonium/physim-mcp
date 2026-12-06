@@ -725,6 +725,121 @@ def _run_status_failure(
     return None
 
 
+_ACTIVE_JOB_STATUSES = frozenset({"RUNNING", "PENDING"})
+#: Bound the `.runtime/jobs` scan for a run whose job id is not recorded.
+_JOB_SCAN_LIMIT = 256
+
+
+def _job_for_run(
+    store: WorkspaceStore, record: ProjectRecord, run_id: str
+) -> dict[str, Any] | None:
+    """Find the detached job record that owns ``run_id`` (if any)."""
+    if not run_id:
+        return None
+    candidates: list[str] = []
+    metadata = record.metadata or {}
+    recorded = metadata.get("last_job_id")
+    if isinstance(recorded, str) and recorded.strip():
+        candidates.append(recorded.strip())
+    jobs_dir = store.root / ".runtime" / "jobs"
+    if jobs_dir.is_dir():
+        try:
+            paths = sorted(
+                jobs_dir.glob("*.json"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:  # pragma: no cover - defensive
+            paths = []
+        for path in paths[:_JOB_SCAN_LIMIT]:
+            if path.stem in candidates:
+                continue
+            try:
+                payload = read_json(path)
+            except (ValueError, OSError):
+                continue
+            if str(payload.get("run_id") or "") == run_id:
+                candidates.append(path.stem)
+                break
+    for job_id in candidates:
+        try:
+            job = get_job_status(store.root, job_id)
+        except Exception:  # pragma: no cover - a vanished job is not a match
+            continue
+        if str(job.get("run_id") or "") == run_id:
+            return job
+    return None
+
+
+def _missing_manifest_failure(
+    store: WorkspaceStore,
+    record: ProjectRecord,
+    run_id: str,
+    *,
+    is_current: bool,
+) -> dict[str, Any]:
+    """Explain a not-yet-written ``manifest.json`` from the job record.
+
+    A newly launched current run has no manifest until the worker starts (or,
+    for a sweep, until it finishes); reporting ``run_not_found`` there would be
+    wrong. Consult ``.runtime/jobs/`` (and the launch metadata) and return the
+    actionable in-flight/cancelled/failed state.
+    """
+    job = _job_for_run(store, record, run_id)
+    job_status = str(job.get("status") or "") if job is not None else ""
+    metadata_status = str((record.metadata or {}).get("last_job_status") or "")
+    extra: dict[str, Any] = {"run_id": run_id, "is_current_run": is_current}
+    if job is not None:
+        extra["job"] = _job_summary(job)
+
+    if job_status == RunStatus.CANCELLED.value or (
+        job is None and is_current and metadata_status == RunStatus.CANCELLED.value
+    ):
+        return _error_envelope(
+            "run_cancelled",
+            f"run {run_id!r} was cancelled before producing a manifest; launch a new "
+            "sim_run/sim_sweep and wait for COMPLETED before reading results or "
+            "visualizing.",
+            record=record,
+            status=RunStatus.CANCELLED.value,
+            **extra,
+        )
+    if job_status == RunStatus.FAILED.value or (
+        job is None and is_current and metadata_status == RunStatus.FAILED.value
+    ):
+        detail = (
+            str(job.get("error") or "see the run/job log for details")
+            if job is not None
+            else "the worker exited before writing a manifest"
+        )
+        return _error_envelope(
+            "run_failed",
+            f"run {run_id!r} failed before producing a manifest: {detail}",
+            record=record,
+            status=RunStatus.FAILED.value,
+            **extra,
+        )
+    if job_status in _ACTIVE_JOB_STATUSES or (
+        job is None
+        and is_current
+        and (record.active_jobs or metadata_status in _ACTIVE_JOB_STATUSES)
+    ):
+        return _error_envelope(
+            "run_in_progress",
+            f"run {run_id!r} is still running and has not written its manifest yet; "
+            "poll sim_status(job_id=...) until it reaches COMPLETED.",
+            record=record,
+            status=RunStatus.RUNNING.value,
+            **extra,
+        )
+    return _error_envelope(
+        "run_not_found",
+        f"run {run_id!r} has no manifest and no active job record; the run may not "
+        "have started. Check the run_id or launch sim_run/sim_sweep.",
+        **extra,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Server factory
 # ---------------------------------------------------------------------------
@@ -1305,13 +1420,8 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
-                return _error_envelope(
-                    "run_not_found",
-                    f"run {target!r} has not produced a manifest yet; poll "
-                    f"sim_status(job_id=...) or wait for the worker to finish.",
-                    record=record,
-                    run_id=target,
-                    is_current_run=is_current,
+                return _missing_manifest_failure(
+                    store, record, target, is_current=is_current
                 )
             status = str(manifest.get("status") or "")
             failure = _run_status_failure(record, target, manifest, is_current=is_current)
@@ -1392,13 +1502,8 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
-                return _error_envelope(
-                    "run_not_found",
-                    f"run {target!r} has not produced a manifest yet; poll "
-                    f"sim_status(job_id=...) until it reaches COMPLETED.",
-                    record=record,
-                    run_id=target,
-                    is_current_run=is_current,
+                return _missing_manifest_failure(
+                    store, record, target, is_current=is_current
                 )
             status = str(manifest.get("status") or "")
             failure = _run_status_failure(record, target, manifest, is_current=is_current)
@@ -1510,13 +1615,8 @@ def create_mcp_server(workspace_root: Path | str | None = None) -> FastMCP:
             is_current = target == (record.last_run_id or "")
             manifest = _run_manifest(project_dir, target)
             if manifest is None:
-                return _error_envelope(
-                    "run_not_found",
-                    f"run {target!r} has not produced a manifest yet; poll "
-                    f"sim_status(job_id=...) until it reaches COMPLETED.",
-                    record=record,
-                    run_id=target,
-                    is_current_run=is_current,
+                return _missing_manifest_failure(
+                    store, record, target, is_current=is_current
                 )
             status = str(manifest.get("status") or "")
             failure = _run_status_failure(record, target, manifest, is_current=is_current)

@@ -379,16 +379,23 @@ def _record_project_outcome(
     *,
     error: str | None = None,
 ) -> ProjectRecord | None:
-    """Persist the job outcome; advance to ``SOLVED`` only on ``COMPLETED``."""
+    """Persist the job outcome; advance to ``SOLVED`` only for the current run.
+
+    A late completion of an older job still removes itself from ``active_jobs``
+    and appends its ``run_id`` to ``run_ids``, but it must not overwrite a newer
+    ``last_run_id`` nor claim that the newer (possibly cancelled) run was
+    solved.  Only a job whose ``run_id`` is the project's current run — or a
+    project that has no run yet — may advance the stage to ``SOLVED``.
+    """
 
     def mutate(record: ProjectRecord) -> bool:
         record.active_jobs = [item for item in record.active_jobs if item != job_id]
         if status == RunStatus.COMPLETED:
             if run_id and run_id not in record.run_ids:
                 record.run_ids = [*record.run_ids, run_id]
-            if run_id:
+            if run_id and record.last_run_id in {None, "", run_id}:
                 record.last_run_id = run_id
-            record.stage = WorkflowStage.SOLVED
+                record.stage = WorkflowStage.SOLVED
         metadata = dict(record.metadata or {})
         metadata["last_job_id"] = job_id
         metadata["last_job_status"] = status.value
