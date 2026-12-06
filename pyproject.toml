@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "physim-mcp"
+version = "0.1.0"
+description = "Conversational multiphysics FEM simulation platform exposed over MCP."
+requires-python = ">=3.11"
+# The runtime stack (DOLFINx, petsc4py, gmsh, PyVista, FastMCP, ...) is provisioned
+# by scripts/bootstrap_toolchain.sh into the local `.toolchain` conda-forge env, so it
+# is intentionally not listed as PyPI dependencies here.
+dependencies = []
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

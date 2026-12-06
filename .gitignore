@@ -1,0 +1,21 @@
+# Local toolchain (micromamba, conda-forge env, solidcraft-cli)
+.toolchain/
+
+# Superpowers session artifacts
+.superpowers/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / frontend
+node_modules/
