@@ -288,6 +288,9 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
             field_names.append("T")
         field_names.extend(surface_names)
         parameter_values = {parameter.name: float(parameter.value) for parameter in spec.parameters}
+        # ``t``/``time`` are implicit model symbols; surface forms resolve them
+        # through ctx.params (and per-submesh copies).
+        parameter_values.setdefault("t", 0.0)
         for surface_field in spec.surface_fields:
             gamma_max = surface_field.gamma_max
             if gamma_max is not None:

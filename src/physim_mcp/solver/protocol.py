@@ -31,6 +31,13 @@ and hand-written ``weak_form.py`` modules can be validated statically:
 ``params``
     Live ``dolfinx.fem.Constant`` objects keyed by declared parameter name.  A
     sweep mutates ``Constant.value`` in place, so forms never need rebuilding.
+``submesh_params``
+    ``(region, parameter name) -> dolfinx.fem.Constant`` copies created on a
+    facet submesh by generated surface-diffusion terms.  Their scalar storage is
+    shared with the matching ``ctx.params`` entry, so mutating the parent
+    ``Constant.value`` also updates the compiled surface form; ``set_param``
+    performs the same synchronization explicitly and also supports plain-float
+    parameters.
 ``dt`` / ``coordinate_system`` / ``area_scale`` / ``is_steady``
     Time step, geometry weighting (axisymmetric ``2*pi*r`` or 1D cross-section
     area), and the steady-state switch honoured by the generated residuals.
@@ -162,6 +169,28 @@ class FormContext:
     point_scalar_values: dict[str, Any] = field(default_factory=dict)
     cell_tag_ids: dict[str, int] = field(default_factory=dict)
     facet_tag_ids: dict[str, int] = field(default_factory=dict)
+    submesh_params: dict[tuple[str, str], Any] = field(default_factory=dict)
+
+    def set_param(self, name: str, value: Any) -> None:
+        """Update a live parameter on the parent mesh and its submesh copies.
+
+        Prefer this over assigning ``ctx.params[name].value`` when a model uses
+        surface diffusion: it also refreshes any per-submesh
+        ``dolfinx.fem.Constant`` kept in :attr:`submesh_params`.  Assigning the
+        parent ``Constant.value`` directly works as well because the generated
+        helper shares the underlying scalar storage.
+        """
+        try:
+            current = self.params[name]
+        except KeyError:
+            raise KeyError(f"unknown parameter {name!r}") from None
+        if hasattr(current, "value"):
+            current.value = value
+        else:
+            self.params[name] = value
+        for (_region, parameter_name), constant in self.submesh_params.items():
+            if parameter_name == name and hasattr(constant, "value"):
+                constant.value = value
 
 
 @dataclass

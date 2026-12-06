@@ -17,11 +17,14 @@ and the declared cross-section ``ctx.area_scale`` for 1D models.  1D
 point-bound surface species are emitted as :class:`ScalarODEBlock` closures
 instead of codim-1 facet UFL residuals.
 
-Surface-diffusion coefficients are resolved to Python floats at build time:
-FFCx cannot combine parent-mesh ``fem.Constant`` objects with a facet-submesh
-cell integral.  Such coefficients may depend on declared parameters, the surface
-species itself and facet-submesh coordinates; parent bulk/thermal dependencies
-are rejected with an actionable error.
+Surface-diffusion coefficients use live per-submesh ``fem.Constant`` copies
+(``ctx.submesh_params``) whose scalar storage is shared with ``ctx.params``, so a
+parameter sweep updates the already-compiled facet-submesh form without a
+rebuild (FFCx cannot combine parent-mesh ``fem.Constant`` objects with a
+facet-submesh cell integral).  Such coefficients may depend on declared
+parameters, time, the isothermal operating temperature, the surface species
+itself and facet-submesh coordinates; parent bulk/thermal field dependencies are
+rejected with an actionable error.
 
 The module is import-light (stdlib + schemas); the generated code is plain UFL
 and is never imported here.
@@ -93,7 +96,7 @@ class _EmitContext:
     side: str | None = None
     values: bool = False  # emit ``values[...]``/numeric parameter reads
     mesh: str | None = None  # spatial-coordinate mesh expression
-    numeric_params: bool = False  # inline parameter values as floats
+    submesh_region: str | None = None  # live per-submesh parameter copies
     submesh_only: bool = False  # reject parent-mesh fields/coordinates
 
 
@@ -204,6 +207,7 @@ class _WeakFormGenerator:
         self.body: list[str] = []
         self.uses_dirichlet = False
         self.uses_param_value = False
+        self.uses_submesh_param = False
         self._bcs_index = 0
 
     # ------------------------------------------------------------------
@@ -294,7 +298,7 @@ class _WeakFormGenerator:
         if name in _TEMPERATURE_ALIASES:
             if self.thermal_active:
                 return self._bulk_value("T", context)
-            return self._temperature_constant()
+            return self._temperature_constant(context)
         if name == "pi":
             return "ufl.pi"
         if name == "e":
@@ -307,7 +311,16 @@ class _WeakFormGenerator:
             target = context.mesh or "ctx.mesh"
             return f"ufl.SpatialCoordinate({target})[{_COORDINATE_INDICES[name]}]"
         if name in ("t", "time"):
-            return f"_param_value(ctx, {_quote('t')})" if context.values else 'ctx.params["t"]'
+            if context.values:
+                self.uses_param_value = True
+                return f"_param_value(ctx, {_quote('t')})"
+            if context.submesh_region is not None:
+                self.uses_submesh_param = True
+                return (
+                    f"_submesh_param(ctx, {_quote(context.submesh_region)}, "
+                    f"{_quote('t')})"
+                )
+            return 'ctx.params["t"]'
         raise CodegenError(f"unknown symbol {name!r} referenced at {context.path}")
 
     def _bulk_value(self, name: str, context: _EmitContext) -> str:
@@ -334,9 +347,15 @@ class _WeakFormGenerator:
         return f"ctx.functions[{_quote(name)}]"
 
     def _parameter(self, name: str, context: _EmitContext) -> str:
-        if context.values or context.numeric_params:
+        if context.values:
             self.uses_param_value = True
             return f"_param_value(ctx, {_quote(name)})"
+        if context.submesh_region is not None:
+            self.uses_submesh_param = True
+            return (
+                f"_submesh_param(ctx, {_quote(context.submesh_region)}, "
+                f"{_quote(name)})"
+            )
         return f"ctx.params[{_quote(name)}]"
 
     def _trace(self, node: TraceExpr, context: _EmitContext) -> str:
@@ -368,12 +387,21 @@ class _WeakFormGenerator:
                     key = f"T__{'plus' if side == '+' else 'minus'}"
                     return f"values[{_quote(key)}]"
                 return f'ctx.functions["T"]({_quote(side)})'
-            return self._temperature_constant()
+            return self._temperature_constant(context)
         raise CodegenError(f"trace() references unknown field {field!r} at {context.path}")
 
-    def _temperature_constant(self) -> str:
+    def _temperature_constant(self, context: _EmitContext) -> str:
         """Constant operating-point temperature used by isothermal reductions."""
         if "T_operating" in self.param_names:
+            if context.values:
+                self.uses_param_value = True
+                return f"_param_value(ctx, {_quote('T_operating')})"
+            if context.submesh_region is not None:
+                self.uses_submesh_param = True
+                return (
+                    f"_submesh_param(ctx, {_quote(context.submesh_region)}, "
+                    f"{_quote('T_operating')})"
+                )
             return 'ctx.params["T_operating"]'
         initial = _constant_value(self.spec.thermal.initial_value)
         if initial is not None:
@@ -681,7 +709,7 @@ class _WeakFormGenerator:
                 _EmitContext(
                     path=f"surface_fields[{index}].surface_diffusivity",
                     mesh=f"ctx.submeshes[{_quote(field.interface)}]",
-                    numeric_params=True,
+                    submesh_region=field.interface,
                     submesh_only=True,
                 ),
             )
@@ -851,7 +879,7 @@ class _WeakFormGenerator:
         if name in _TEMPERATURE_ALIASES:
             if self.thermal_active:
                 return 'ctx.functions["T"]'
-            return self._temperature_constant()
+            return self._temperature_constant(_EmitContext(path="observable.field"))
         return None
 
     def _flux_coefficient(self, name: str) -> str:
@@ -1131,6 +1159,29 @@ class _WeakFormGenerator:
                 "",
             ]
         )
+        if self.uses_submesh_param:
+            lines.extend(
+                [
+                    "def _submesh_param(ctx, region, name):",
+                    "    key = (region, name)",
+                    "    constant = ctx.submesh_params.get(key)",
+                    "    if constant is not None:",
+                    "        return constant",
+                    "    parent = ctx.params[name]",
+                    "    value = getattr(parent, 'value', parent)",
+                    "    constant = dolfinx.fem.Constant(ctx.submeshes[region], float(value))",
+                    "    cpp = getattr(parent, '_cpp_object', None)",
+                    "    if cpp is not None:",
+                    "        try:",
+                    "            constant._cpp_object = cpp",
+                    "        except AttributeError:",
+                    "            pass",
+                    "    ctx.submesh_params[key] = constant",
+                    "    return constant",
+                    "",
+                    "",
+                ]
+            )
         if self.uses_param_value or (self.is_1d and self.surface_fields):
             lines.extend(
                 [
@@ -1246,7 +1297,7 @@ class _WeakFormGenerator:
             "",
             "import ufl",
         ]
-        if self.uses_dirichlet:
+        if self.uses_dirichlet or self.uses_submesh_param:
             header.append("import dolfinx.fem")
         header.extend(
             [

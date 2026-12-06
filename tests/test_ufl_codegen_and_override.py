@@ -505,9 +505,9 @@ def test_generated_source_reductions_interface_and_1d(tmp_path: Path) -> None:
     assert 'ctx.functions["theta"]("' not in interface_source
     assert 'ctx.dS_interfaces["gamma"]' in interface_source
     assert 'ctx.dx_surfaces["gamma"]' in interface_source
-    # Surface diffusion is evaluated at build time (FFCx cannot mix parent
-    # Constants into facet-submesh integrals).
-    assert '_param_value(ctx, "D_s")' in interface_source
+    # Surface diffusion uses a live per-submesh Constant (FFCx cannot mix
+    # parent-mesh Constants into facet-submesh integrals).
+    assert '_submesh_param(ctx, "gamma", "D_s")' in interface_source
     assert "ScalarODEBlock(" not in interface_source
     assert interface_source.count("ResidualBlock(") == 2  # c_A and theta
 
@@ -1103,6 +1103,7 @@ def test_surface_conservation_flux_is_inward_relative_to_surface(
     }
     context = FormContext(
         mesh=mesh,
+        submeshes={"gamma": mesh},
         dx_parent=ufl.Measure("dx", domain=mesh),
         ds_parent=ufl.Measure("ds", domain=mesh),
         dS_interfaces={"gamma": ufl.Measure("dS", domain=mesh)},
@@ -1143,3 +1144,128 @@ def test_surface_diffusivity_rejects_parent_field_dependence() -> None:
     spec = interface_spec.model_copy(update={"surface_fields": [surface_field]})
     with pytest.raises(ValueError, match="surface-diffusion"):
         generate_weak_form_source(spec)
+
+
+def test_surface_diffusivity_parameters_remain_live(tmp_path: Path) -> None:
+    """D_s, t and the isothermal operating temperature stay live sweep params."""
+    base = _two_domain_interface_spec()
+    payload = base.surface_fields[0].model_dump(mode="json")
+    payload["surface_diffusivity"] = "D_s * (1 + t) * (T / 300)"
+    surface_field = SurfaceFieldSpec.model_validate(payload)
+    spec = base.model_copy(
+        update={
+            "surface_fields": [surface_field],
+            "parameters": [
+                *base.parameters,
+                ParameterDecl(name="T_operating", value=300.0, unit="K"),
+            ],
+            "accepted_reductions": ["isothermal"],
+            "thermal": ThermalSpec(enabled=True, initial_value=300.0),
+        }
+    )
+    source, _ = generate_weak_form_source(spec)
+    assert '_submesh_param(ctx, "gamma", "D_s")' in source
+    assert '_submesh_param(ctx, "gamma", "t")' in source
+    assert '_submesh_param(ctx, "gamma", "T_operating")' in source
+    # No parent-mesh Constant may leak into the facet-submesh form.
+    assert 'ctx.params["D_s"]' not in source
+    assert 'ctx.params["t"]' not in source
+    assert 'ctx.params["T_operating"]' not in source
+    assert "import dolfinx.fem" in source
+
+    path = tmp_path / "weak_form_live.py"
+    digest, issues = validate_and_save_override(source, path, spec=spec)
+    assert digest
+    assert not [issue for issue in issues if issue.severity == "error"]
+    builder = load_weak_form_module(path)
+
+    mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    mesh.topology.create_entities(1)
+    mesh.topology.create_connectivity(1, 2)
+    facets = np.arange(mesh.topology.index_map(1).size_local, dtype=np.int32)
+    facet_tags = dmesh.meshtags(
+        mesh, 1, facets, np.full(len(facets), 10, dtype=np.int32)
+    )
+    facet_tags  # keeps the placeholder interface tag explicit for readers
+    submesh, entity_map = dmesh.create_submesh(mesh, 1, facets)[:2]
+    surface_space = fem.functionspace(submesh, ("Lagrange", 1))
+    theta = fem.Function(surface_space)
+    theta.interpolate(lambda p: 1.0 + p[0])
+    previous_theta = fem.Function(surface_space)
+    previous_theta.x.array[:] = theta.x.array
+    surface_test = ufl.TestFunction(surface_space)
+
+    bulk_space = fem.functionspace(mesh, ("Lagrange", 1))
+    d_s0 = 1.0e-12
+    parameter_values = {
+        "D_A": 1.0e-9,
+        "D_s": d_s0,
+        "k_ads": 0.0,
+        "k_des": 0.0,
+        "k_cat": 0.0,
+        "Gamma_max": 1.0e-5,
+        "T_operating": 300.0,
+        "t": 0.0,
+    }
+    params = {
+        name: fem.Constant(mesh, np.float64(value))
+        for name, value in parameter_values.items()
+    }
+    context = FormContext(
+        mesh=mesh,
+        submeshes={"gamma": submesh},
+        entity_maps=[entity_map],
+        dx_parent=ufl.Measure("dx", domain=mesh),
+        ds_parent=ufl.Measure("ds", domain=mesh),
+        dS_interfaces={"gamma": ufl.Measure("dS", domain=mesh)},
+        dx_surfaces={"gamma": ufl.Measure("dx", domain=submesh)},
+        spaces={"c_A": bulk_space, "theta": surface_space},
+        functions={"c_A": fem.Function(bulk_space), "theta": theta},
+        prev_functions={"c_A": fem.Function(bulk_space), "theta": previous_theta},
+        test_functions={
+            "c_A": ufl.TestFunction(bulk_space),
+            "theta": surface_test,
+        },
+        params=params,
+        dt=fem.Constant(mesh, np.float64(0.1)),
+        coordinate_system="cartesian",
+        cell_tag_ids={"Film": 1, "Substrate": 2},
+        facet_tag_ids={"gamma": 10, "electrode": 3},
+    )
+    bundle = builder(context)
+    assert bundle.residual_blocks[1].unknown_name == "theta"
+    diffusion = bundle.residual_blocks[1].terms[1]
+    compiled = dolfinx.fem.form(diffusion)
+
+    def assemble() -> np.ndarray:
+        vector = dolfinx.fem.petsc.assemble_vector(compiled)
+        vector.assemble()
+        return vector.array.copy()
+
+    baseline = assemble()
+    assert np.linalg.norm(baseline) > 0.0
+
+    # Direct Constant.value mutation updates the already-compiled form.
+    params["D_s"].value = 2.0 * d_s0
+    np.testing.assert_allclose(assemble(), 2.0 * baseline, rtol=1.0e-12, atol=1.0e-15)
+    assert float(context.submesh_params[("gamma", "D_s")].value) == pytest.approx(
+        2.0 * d_s0
+    )
+    params["D_s"].value = d_s0
+
+    params["t"].value = 1.0
+    np.testing.assert_allclose(assemble(), 2.0 * baseline, rtol=1.0e-12, atol=1.0e-15)
+    assert float(context.submesh_params[("gamma", "t")].value) == pytest.approx(1.0)
+    params["t"].value = 0.0
+
+    params["T_operating"].value = 600.0
+    np.testing.assert_allclose(assemble(), 2.0 * baseline, rtol=1.0e-12, atol=1.0e-15)
+    params["T_operating"].value = 300.0
+
+    # The explicit FormContext.set_param hook synchronizes parent + submesh copies.
+    context.set_param("D_s", 3.0 * d_s0)
+    assert float(params["D_s"].value) == pytest.approx(3.0 * d_s0)
+    assert float(context.submesh_params[("gamma", "D_s")].value) == pytest.approx(
+        3.0 * d_s0
+    )
+    np.testing.assert_allclose(assemble(), 3.0 * baseline, rtol=1.0e-12, atol=1.0e-15)
