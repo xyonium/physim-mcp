@@ -148,9 +148,14 @@ class InterfaceTopology:
     swapped: int
 
     @property
-    def plus_first(self) -> np.ndarray:
-        """Subdomain tag of the first (``"+"``) cell of every owned facet."""
+    def plus_cells(self) -> np.ndarray:
+        """Local parent-cell index of the ``"+"`` side of every owned facet."""
         return self.entities[:, 0]
+
+    @property
+    def plus_first(self) -> np.ndarray:
+        """Alias of :attr:`plus_cells` (cell indices, *not* subdomain tags)."""
+        return self.plus_cells
 
 
 @dataclass
@@ -421,7 +426,14 @@ def build_topology_from_mesh(
             requested.append((region, kind))
         for region, kind in dict.fromkeys(requested):
             tag = int(facet_tag_ids[region])
-            facets = np.flatnonzero(facet_tag_values == tag).astype(np.int32)
+            # Only *owned* facets go to ``create_submesh``: DOLFINx adds the ghost
+            # entities it needs, whereas passing ghost facets as well makes it
+            # create extra cells whose local numbering no longer matches
+            # ``cell_map`` (the surface submesh then had 20 cells where the rank
+            # owned 9, with vertices that disagreed with the parent geometry).
+            facets = np.flatnonzero(
+                facet_tag_values[: facet_index_map.size_local] == tag
+            ).astype(np.int32)
             if int(comm.allreduce(int(facets.size), op=MPI.SUM)) == 0:
                 raise ValueError(
                     f"facet tag {tag} for {region!r} matched no facets; the mesh and the "
@@ -471,12 +483,18 @@ def build_topology_from_mesh(
             if ordered.size:
                 first_tags = cell_tag_values[ordered[:, 0]]
                 second_tags = cell_tag_values[ordered[:, 2]]
-                valid = (int(plus_tag), int(minus_tag))
-                if bool(np.any(~np.isin(first_tags, valid)) or np.any(~np.isin(second_tags, valid))):
+                mismatched = [
+                    facet
+                    for facet, first_tag, second_tag in zip(ordered[:, 0], first_tags, second_tags)
+                    if {int(first_tag), int(second_tag)} != {int(plus_tag), int(minus_tag)}
+                ]
+                if mismatched:
                     raise ValueError(
-                        f"interface {name!r} has facets whose cells do not belong to "
-                        f"{interface.plus_domain!r}/{interface.minus_domain!r}; the "
-                        "declared interface sides do not match the mesh"
+                        f"interface {name!r} has {len(mismatched)} facet(s) whose two cells "
+                        f"are not the declared {interface.plus_domain!r}/"
+                        f"{interface.minus_domain!r} pair (first offending facet "
+                        f"{int(mismatched[0])}); the declared interface sides do not match "
+                        "the mesh"
                     )
                 # Put the plus_domain cell first: UFL's ``v("+")`` restriction then
                 # always selects the declared plus side, whatever gmsh did.

@@ -63,6 +63,8 @@ from physim_mcp.solver.fenicsx_sensor import (
 # ---------------------------------------------------------------------------
 
 L_X = 1.0e-3
+L_Y = 2.0e-3
+L_Z = 1.0e-3
 L_SUBSTRATE = 2.0e-4
 L_FILM = 5.0e-5
 MESH_SIZE = 5.0e-5
@@ -450,6 +452,248 @@ def _steady_diffusion_spec() -> ProjectSpec:
     )
 
 
+def _competitive_spec() -> ProjectSpec:
+    """Two coverage species competing for the same sites at x = L.
+
+    Both rows of the 0D block couple to the *other* coverage
+    (``1 - theta_1 - theta_2``), so the scalar Jacobian has non-zero
+    off-diagonal entries and the steady state has a closed form:
+
+        theta_i = K_i c / (1 + (K_1 + K_2) c),   K_i = k_ia / k_id
+
+    The coverage laws are pure ``surface_source`` rates, so the bulk stays at
+    its uniform initial value and the analytic comparison is exact.
+    """
+    return ProjectSpec(
+        name="competitive-points",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="planar",
+        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="k1a", value=2.0e-4, unit="m^3/(mol*s)"),
+            ParameterDecl(name="k1d", value=1.0e-3, unit="1/s"),
+            ParameterDecl(name="k2a", value=5.0e-4, unit="m^3/(mol*s)"),
+            ParameterDecl(name="k2d", value=2.0e-3, unit="1/s"),
+            ParameterDecl(name="Gamma_1", value=1.0e-9, unit="mol/m^2"),
+            ParameterDecl(name="Gamma_2", value=1.0e-9, unit="mol/m^2"),
+            ParameterDecl(name="c_bulk", value=1.0, unit="mol/m^3"),
+        ],
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        boundaries=[
+            _plane("Left", "x", "min", tol=1e-12),
+            _point_plane("Right", L_X),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Slab"],
+                diffusivity="D_A",
+                initial_value="c_bulk",
+                element_degree=1,
+            )
+        ],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta_1",
+                interface="Right",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_1", value=1.0e-9, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+            SurfaceFieldSpec(
+                name="theta_2",
+                interface="Right",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_2", value=1.0e-9, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_1",
+                domain_or_interface="Right",
+                expr="k1a * c_A * (1 - theta_1 - theta_2) - k1d * theta_1",
+                unit="1/s",
+            ),
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_2",
+                domain_or_interface="Right",
+                expr="k2a * c_A * (1 - theta_1 - theta_2) - k2d * theta_2",
+                unit="1/s",
+            ),
+        ],
+        is_steady=True,
+    )
+
+
+def _two_point_spec() -> ProjectSpec:
+    """One species at x = L and one at x = 0, where the bulk value differs.
+
+    With a Dirichlet value ``c_left`` at x = 0 and a constant sink ``S``, the
+    steady profile is ``c(x) = c_left + S/(2D) (x^2 - 2 L x)``, so
+    ``c(0) = c_left`` and ``c(L) = c_left - S L^2 / (2D)``.  The two independent
+    species then settle at ``K c / (1 + K c)`` with *different* ``c``: mixing up
+    the point functionals would give both the same coverage.
+    """
+    return ProjectSpec(
+        name="two-point-species",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="planar",
+        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
+            ParameterDecl(name="S", value=2.0e-3, unit="mol/(m^3*s)"),
+            ParameterDecl(name="k_a", value=2.0e-4, unit="m^3/(mol*s)"),
+            ParameterDecl(name="k_d", value=1.0e-3, unit="1/s"),
+            ParameterDecl(name="Gamma_max", value=1.0e-9, unit="mol/m^2"),
+        ],
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        boundaries=[
+            _plane("Left", "x", "min", tol=1e-12),
+            _point_plane("Right", L_X),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Slab"],
+                diffusivity="D_A",
+                initial_value="c_left",
+                element_degree=1,
+            )
+        ],
+        surface_fields=[
+            SurfaceFieldSpec(
+                name="theta_left",
+                interface="Left",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-9, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+            SurfaceFieldSpec(
+                name="theta_right",
+                interface="Right",
+                representation="coverage",
+                gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-9, unit="mol/m^2"),
+                surface_diffusivity=0.0,
+                initial_value=0.0,
+                element_degree=1,
+            ),
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_left",
+                domain_or_interface="Left",
+                expr="k_a * c_A * (1 - theta_left) - k_d * theta_left",
+                unit="1/s",
+            ),
+            RateLawSpec(
+                kind="surface_source",
+                target_field="theta_right",
+                domain_or_interface="Right",
+                expr="k_a * c_A * (1 - theta_right) - k_d * theta_right",
+                unit="1/s",
+            ),
+            RateLawSpec(
+                kind="bulk_source",
+                target_field="c_A",
+                domain_or_interface="Slab",
+                expr="-S",
+                unit="mol/(m^3*s)",
+            ),
+        ],
+        bcs=[BCSpec(field="c_A", boundary="Left", kind="dirichlet", expr="c_left")],
+        is_steady=True,
+    )
+
+
+def _recovering_bounds_spec() -> ProjectSpec:
+    """Start below zero and diffuse back into bounds (no clipping anywhere)."""
+    return ProjectSpec(
+        name="recovering-bounds",
+        domain="sensor_rd",
+        dimension=1,
+        coordinate_system="planar",
+        characteristic_scales=CharacteristicScales(area=1.0e-6),
+        parameters=[
+            ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
+            ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
+        ],
+        subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
+        boundaries=[
+            _plane("Left", "x", "min", tol=1e-12),
+            _point_plane("Right", L_X),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Slab"],
+                diffusivity="D_A",
+                initial_value=-0.5,
+                element_degree=1,
+            )
+        ],
+        bcs=[BCSpec(field="c_A", boundary="Left", kind="dirichlet", expr="c_left")],
+        t_end=2.0e3,
+        dt=2.5e2,
+    )
+
+
+def _box3d_spec() -> ProjectSpec:
+    """Steady 3D thermal box: linear profile, exact under uniform refinement."""
+    return ProjectSpec(
+        name="box3d-thermal",
+        domain="sensor_rd",
+        dimension=3,
+        coordinate_system="cartesian",
+        characteristic_scales=CharacteristicScales(area=L_X * L_Y),
+        parameters=[
+            ParameterDecl(name="T_left", value=300.0, unit="K"),
+            ParameterDecl(name="T_right", value=330.0, unit="K"),
+        ],
+        subdomains=[SubdomainSpec(name="Substrate"), SubdomainSpec(name="Film")],
+        boundaries=[
+            _plane("Left", "x", "min"),
+            _plane("Right", "x", "max"),
+        ],
+        thermal=ThermalSpec(
+            enabled=True,
+            domains=[],
+            rho=1000.0,
+            cp=1000.0,
+            k=0.5,
+            q_ext=0.0,
+            initial_value=300.0,
+        ),
+        bcs=[
+            BCSpec(field="T", boundary="Left", kind="dirichlet", expr="T_left"),
+            BCSpec(field="T", boundary="Right", kind="dirichlet", expr="T_right"),
+        ],
+        observables=[
+            ObservableSpec(
+                name="T_avg",
+                kind="volume_average",
+                field="T",
+                region="Substrate",
+                unit="K",
+            )
+        ],
+        is_steady=True,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -459,6 +703,83 @@ def _build_mesh(tmp_path: Path, spec: ProjectSpec, geometry: dict) -> MeshArtifa
     """Build a real conformal mesh with the public mesher and freeze it on disk."""
     geom = build_native_geometry(geometry, tmp_path / "geometry")
     return generate_mesh(tmp_path, spec, geom, mesh_size=MESH_SIZE)
+
+
+def _build_box3d_mesh(tmp_path: Path) -> MeshArtifact:
+    """Two stacked boxes with a conformal internal interface, tagged via gmsh."""
+    import gmsh
+
+    from physim_mcp.schemas.expr import hash_canonical
+
+    root = tmp_path / "box3d"
+    msh_path = root / "domain.msh"
+    msh_path.parent.mkdir(parents=True, exist_ok=True)
+    z_mid = 0.5 * L_Z
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("box3d")
+        lower = gmsh.model.occ.addBox(0.0, 0.0, 0.0, L_X, L_Y, z_mid)
+        upper = gmsh.model.occ.addBox(0.0, 0.0, z_mid, L_X, L_Y, L_Z - z_mid)
+        gmsh.model.occ.fragment([(3, lower)], [(3, upper)])
+        gmsh.model.occ.synchronize()
+        volumes = [tag for _dim, tag in gmsh.model.getEntities(3)]
+        centers = {tag: gmsh.model.occ.getCenterOfMass(3, tag) for tag in volumes}
+        substrate = min(volumes, key=lambda tag: centers[tag][2])
+        film = max(volumes, key=lambda tag: centers[tag][2])
+        surfaces = [tag for _dim, tag in gmsh.model.getEntities(2)]
+        tolerance = 1.0e-6  # OCC reports bounding boxes with a 1e-7 tolerance
+        def bounds(tag: int) -> tuple[float, ...]:
+            return tuple(gmsh.model.getBoundingBox(2, tag))
+        def flat(tag: int, axis: int, value: float) -> bool:
+            box = bounds(tag)
+            return abs(box[axis] - value) <= tolerance and abs(box[3 + axis] - value) <= tolerance
+        interface = next(
+            tag
+            for tag in surfaces
+            if flat(tag, 2, z_mid) and abs((bounds(tag)[3] - bounds(tag)[0]) - L_X) <= tolerance
+        )
+        left = [tag for tag in surfaces if flat(tag, 0, 0.0)]
+        right = [tag for tag in surfaces if flat(tag, 0, L_X)]
+        tags = {
+            "Substrate": gmsh.model.addPhysicalGroup(3, [substrate]),
+            "Film": gmsh.model.addPhysicalGroup(3, [film]),
+            "zmid": gmsh.model.addPhysicalGroup(2, [interface]),
+            "Left": gmsh.model.addPhysicalGroup(2, left),
+            "Right": gmsh.model.addPhysicalGroup(2, right),
+        }
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 1.1e-3)
+        gmsh.model.mesh.generate(3)
+        gmsh.write(str(msh_path))
+    finally:
+        gmsh.finalize()
+    return MeshArtifact(
+        mesh_hash=hash_canonical({"box3d": [L_X, L_Y, L_Z]}),
+        msh_path=msh_path,
+        dimension=3,
+        subdomain_tags={"Substrate": tags["Substrate"], "Film": tags["Film"]},
+        boundary_tags={"Left": tags["Left"], "Right": tags["Right"]},
+        interface_tags={"zmid": tags["zmid"]},
+        interface_sides={
+            "zmid": {"plus_domain": "Film", "minus_domain": "Substrate"}
+        },
+    )
+
+
+def _sorted_rows(array: np.ndarray) -> np.ndarray:
+    return array[np.lexsort(array.T[::-1])]
+
+
+def _cell_centroids(npz_path: Path) -> np.ndarray:
+    """Cell centroids of a saved archive, checking the connectivity is in range."""
+    arrays = np.load(npz_path)
+    points = arrays["points"]
+    cells = arrays["cells"]
+    assert cells.size == 0 or (cells.min() >= 0 and cells.max() < points.shape[0]), (
+        f"{npz_path}: cell connectivity {cells.min()}..{cells.max()} is outside "
+        f"[0, {points.shape[0]})"
+    )
+    return points[cells].mean(axis=1)
 
 
 def _run(
@@ -675,9 +996,52 @@ def test_one_sided_internal_interface_reversed_orientation_and_mpi(tmp_path):
     # by 1e-12 m^2/s); the transient must stay on the same physical branch.
     _assert_close(_comparable(results["forward"]), _comparable(diffusive), rtol=1.0e-2)
 
+    # ``theta_bar`` must be the *spatial* surface average, not a vertex mean:
+    # the generated ``theta_avg`` observable is exactly that integral.
+    forward = results["forward"]
+    assert forward.kpis["theta_bar_theta"] == pytest.approx(
+        forward.metrics["observable_theta_avg"], rel=1.0e-8
+    )
+    assert "bulk:c_A_over_T" not in forward.diagnostics["selectivity_ratios"]
+    assert forward.diagnostics["selectivity_ratios"], "expected pairwise selectivity ratios"
+    assert forward.kpis["selectivity"] == pytest.approx(
+        next(iter(forward.diagnostics["selectivity_ratios"].values()))
+    )
+
     # Serial vs 2-rank MPI must agree on every observable.
     mpi_values = _run_mpi(tmp_path / "forward" / "mpi", _two_domain_spec(), meshes["forward"])
-    _assert_close(_comparable(results["forward"]), mpi_values, rtol=1.0e-7)
+    _assert_close(_comparable(forward), mpi_values, rtol=1.0e-7)
+
+    # ... and the gathered archives must carry *valid, identical* connectivity:
+    # per-rank local vertex indices were once used as global ids, which produced
+    # out-of-range cells and a scrambled surface submesh.
+    serial_manifest = json.loads(
+        (tmp_path / "forward" / "run" / "fields" / "fields_manifest.json").read_text()
+    )
+    mpi_manifest = json.loads(
+        (tmp_path / "forward" / "mpi" / "mpi_run" / "fields" / "fields_manifest.json").read_text()
+    )
+    assert [entry["mesh_key"] for entry in serial_manifest["meshes"]] == [
+        entry["mesh_key"] for entry in mpi_manifest["meshes"]
+    ]
+    for serial_entry, mpi_entry in zip(serial_manifest["meshes"], mpi_manifest["meshes"]):
+        serial_centroids = _cell_centroids(tmp_path / "forward" / "run" / serial_entry["npz"])
+        mpi_centroids = _cell_centroids(
+            tmp_path / "forward" / "mpi" / "mpi_run" / mpi_entry["npz"]
+        )
+        assert mpi_centroids.shape == serial_centroids.shape
+        # Rank ownership permutes the cell order, so compare lexicographically
+        # sorted centroids (a per-column sort would scramble the pairing).
+        np.testing.assert_allclose(
+            _sorted_rows(mpi_centroids),
+            _sorted_rows(serial_centroids),
+            rtol=0.0,
+            atol=1.0e-12,
+        )
+        mpi_arrays = np.load(tmp_path / "forward" / "mpi" / "mpi_run" / mpi_entry["npz"])
+        np.testing.assert_allclose(
+            mpi_arrays["times"], np.load(tmp_path / "forward" / "run" / serial_entry["npz"])["times"]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -720,6 +1084,16 @@ def test_1d_point_surface_species_conservation(tmp_path):
     manifest = json.loads((tmp_path / "run" / "fields" / "fields_manifest.json").read_text())
     assert manifest["scalar_fields"]["theta"]["final"] == pytest.approx(block["final"])
 
+    # theta_bar for a 0D point species *is* the scalar coverage ...
+    assert result.kpis["theta_bar_theta"] == pytest.approx(block["final"])
+    # ... and a transient rise to equilibrium does have a t90 ...
+    assert result.kpis["t_90"] == pytest.approx(result.kpis["scalar_theta_t90"], rel=0.0)
+    # ... while a monotone rise has no recovery phase at all.
+    assert "recovery_time" not in result.kpis
+    assert "t_90" in result.diagnostics["kpi_details"]["unavailable_kpis"] or (
+        result.kpis["t_90"] > 0.0
+    )
+
     # The 0D scalar block is a real PETSc unknown: it must be rank-safe too.
     serial_values = dict(_comparable(result))
     mpi_values = _run_mpi(tmp_path / "mpi", _one_d_point_spec(), mesh)
@@ -731,7 +1105,7 @@ def test_1d_point_surface_species_conservation(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_snes_failure_nan_rollback_and_bounds_reporting(tmp_path):
+def test_snes_failure_nan_rollback_and_bounds_reporting(tmp_path, monkeypatch):
     # (1) A stiff steady problem with a single Newton iteration must raise.
     steady_spec = _stiff_closed_slab_spec(is_steady=True, t_end=1.0, dt=1.0)
     steady_mesh = _build_mesh(tmp_path / "steady", steady_spec, _one_d_geometry())
@@ -788,6 +1162,59 @@ def test_snes_failure_nan_rollback_and_bounds_reporting(tmp_path):
     assert saved.min() == pytest.approx(stats["c_A"]["final_min"], rel=1.0e-12)
     assert saved.min() < 0.0
 
+    # (4) Exhausting max_steps before t_end is a *failure*, not a partial success.
+    truncated_spec = _stiff_closed_slab_spec(is_steady=False, t_end=1.0e-1, dt=1.0e-2)
+    truncated_mesh = _build_mesh(tmp_path / "truncated", truncated_spec, _one_d_geometry())
+    truncated_dir = tmp_path / "truncated" / "run"
+    with pytest.raises(SolverNotConvergedError) as truncated:
+        _run(
+            truncated_spec,
+            truncated_mesh,
+            truncated_dir,
+            solver_options={"max_steps": 1},
+        )
+    assert "max_steps" in str(truncated.value).lower()
+    assert truncated.value.diagnostics["converged"] is False
+    assert truncated.value.diagnostics["reached_time"] < truncated.value.diagnostics["t_end"]
+    truncated_manifest = json.loads((truncated_dir / "manifest.json").read_text())
+    assert truncated_manifest["status"] == "FAILED"
+    assert truncated_manifest["converged"] is False
+
+    # (5) An *unexpected* solver exception must still leave a FAILED manifest.
+    crashing_spec = _one_d_point_spec()
+    crashing_mesh = _build_mesh(tmp_path / "crash", crashing_spec, _one_d_geometry())
+    crashing_dir = tmp_path / "crash" / "run"
+    from physim_mcp.solver.fenicsx_sensor import _MonolithicSnesSolver
+
+    def _explode(self):
+        raise ZeroDivisionError("injected solver failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_MonolithicSnesSolver, "solve", _explode)
+        with pytest.raises(SolverNotConvergedError) as crashed:
+            _run(crashing_spec, crashing_mesh, crashing_dir)
+    assert "ZeroDivisionError" in str(crashed.value)
+    crashed_manifest = json.loads((crashing_dir / "manifest.json").read_text())
+    assert crashed_manifest["status"] == "FAILED"
+    assert crashed_manifest["diagnostics"]["exception"] == "ZeroDivisionError"
+
+    # (6) Bounds flags are based on *run-wide* extrema: a state that starts out
+    # of bounds and recovers is still reported (and never clipped).
+    recovering_spec = _recovering_bounds_spec()
+    recovering_mesh = _build_mesh(tmp_path / "recovering", recovering_spec, _one_d_geometry())
+    recovering = _run(recovering_spec, recovering_mesh, tmp_path / "recovering" / "run")
+    assert recovering.converged is True
+    recovered = recovering.diagnostics["bounds_violations"]["c_A"]
+    assert recovered["run_min"] < 0.0 <= recovered["final_min"]
+    assert recovered["negative"] is True
+    assert recovered["final_negative"] is False
+    assert recovered["violated"] is True
+    assert recovering.diagnostics["field_stats"]["c_A"]["final_min"] >= 0.0
+    initial_frame = np.load(
+        tmp_path / "recovering" / "run" / "fields" / "parent.npz"
+    )["values__c_A"][0]
+    assert initial_frame.min() == pytest.approx(-0.5, rel=1.0e-12)
+
 
 # ---------------------------------------------------------------------------
 # 4. The plain blocked ``NonlinearProblem`` path
@@ -829,7 +1256,119 @@ def test_optional_refinement_check_reports_observable_drift(tmp_path):
     assert (tmp_path / "refined" / "refinement_check" / "manifest.json").is_file()
 
 # ---------------------------------------------------------------------------
-# 6. Adapter contract: protocol, registry and spec validation
+# 6. Several 0D scalar blocks: cross coupling and per-point functionals
+# ---------------------------------------------------------------------------
+
+
+def test_competitive_scalar_jacobian_and_point_functional_cache(tmp_path):
+    """Two coverage species must not share one point functional or one row.
+
+    ``_competitive_spec`` couples ``theta_1`` and ``theta_2`` through
+    ``1 - theta_1 - theta_2``, so the scalar Jacobian must carry non-zero
+    off-diagonal entries; its closed form at the analytic steady state is
+
+        J = [[k1a c + k1d, k1a c], [k2a c, k2a c + k2d]]
+
+    ``_two_point_spec`` places one species at x = 0 and one at x = L, where the
+    bulk value differs: caching the point functional by field name alone made the
+    second species read the first species' location.
+    """
+    competitive_spec = _competitive_spec()
+    competitive_mesh = _build_mesh(tmp_path / "competitive", competitive_spec, _one_d_geometry())
+    competitive = _run(competitive_spec, competitive_mesh, tmp_path / "competitive" / "run")
+    assert competitive.converged is True
+    assert competitive.diagnostics["solver_path"] == "snes_scalar"
+
+    k1a, k1d = 2.0e-4, 1.0e-3
+    k2a, k2d = 5.0e-4, 2.0e-3
+    concentration = 1.0
+    total = 1.0 + (k1a / k1d + k2a / k2d) * concentration
+    expected_1 = (k1a / k1d) * concentration / total
+    expected_2 = (k2a / k2d) * concentration / total
+
+    blocks = competitive.diagnostics["scalar_blocks"]
+    assert blocks["theta_1"]["final"] == pytest.approx(expected_1, rel=1.0e-6)
+    assert blocks["theta_2"]["final"] == pytest.approx(expected_2, rel=1.0e-6)
+    assert competitive.kpis["theta_bar_theta_1"] == pytest.approx(expected_1, rel=1.0e-6)
+    assert competitive.kpis["theta_bar_theta_2"] == pytest.approx(expected_2, rel=1.0e-6)
+
+    jacobian = competitive.diagnostics["scalar_jacobian"]
+    assert jacobian["names"] == ["theta_1", "theta_2"]
+    matrix = np.asarray(jacobian["matrix"], dtype=float)
+    # The coverage residual is scaled by gamma_max (inventory per unit coverage),
+    # so the Jacobian is gamma_max * d(rate)/d(theta).
+    gamma = 1.0e-9
+    analytic = gamma * np.asarray(
+        [
+            [k1a * concentration + k1d, k1a * concentration],
+            [k2a * concentration, k2a * concentration + k2d],
+        ]
+    )
+    # The off-diagonal terms are the whole point of this fix.
+    assert abs(matrix[0, 1]) > 0.0 and abs(matrix[1, 0]) > 0.0
+    np.testing.assert_allclose(matrix, analytic, rtol=1.0e-6, atol=0.0)
+
+    # Pairwise selectivity across two surface species.
+    ratios = competitive.diagnostics["selectivity_ratios"]
+    assert ratios["surface:theta_1_over_theta_2"] == pytest.approx(
+        expected_1 / expected_2, rel=1.0e-6
+    )
+    assert competitive.kpis["selectivity"] == pytest.approx(
+        ratios["surface:theta_1_over_theta_2"], rel=1.0e-6
+    )
+    # A steady solve has a single frame, so no response time may be invented.
+    assert "t_90" not in competitive.kpis
+    assert "recovery_time" not in competitive.kpis
+
+    two_point_spec = _two_point_spec()
+    two_point_mesh = _build_mesh(tmp_path / "two_point", two_point_spec, _one_d_geometry())
+    two_point = _run(two_point_spec, two_point_mesh, tmp_path / "two_point" / "run")
+    assert two_point.converged is True
+    c_left = 2.0
+    sink, diffusivity = 2.0e-3, 1.0e-9
+    c_right = c_left - sink * L_X**2 / (2.0 * diffusivity)
+    assert c_right == pytest.approx(1.0, rel=1.0e-9)
+    ratio = 2.0e-4 / 1.0e-3
+    expected_left = ratio * c_left / (1.0 + ratio * c_left)
+    expected_right = ratio * c_right / (1.0 + ratio * c_right)
+    assert expected_left / expected_right > 1.5  # the two points must differ
+    blocks = two_point.diagnostics["scalar_blocks"]
+    assert blocks["theta_left"]["point_coord"] == pytest.approx(0.0)
+    assert blocks["theta_right"]["point_coord"] == pytest.approx(L_X)
+    assert blocks["theta_left"]["final"] == pytest.approx(expected_left, rel=1.0e-6)
+    assert blocks["theta_right"]["final"] == pytest.approx(expected_right, rel=1.0e-6)
+
+
+# ---------------------------------------------------------------------------
+# 7. 3D runs and the 3D two-level refinement check
+# ---------------------------------------------------------------------------
+
+
+def test_three_dimensional_refinement_check(tmp_path):
+    spec = _box3d_spec()
+    mesh = _build_box3d_mesh(tmp_path)
+    result = _run(spec, mesh, tmp_path / "run")
+    assert result.status is RunStatus.COMPLETED, result.error
+    assert result.converged is True
+    # Linear steady conduction between 300 K and 330 K averages to 315 K.
+    assert result.metrics["observable_T_avg"] == pytest.approx(315.0, rel=1.0e-9)
+    assert result.diagnostics["mesh"]["dimension"] == 3
+    coarse_cells = result.diagnostics["mesh"]["n_cells"]
+
+    refined = _run(spec, mesh, tmp_path / "refined", solver_options={"refinement_check": True})
+    check = refined.diagnostics["refinement_check"]
+    assert check["performed"] is True, check
+    assert check["levels"] == 2
+    # A uniform tetrahedral refinement multiplies every cell by eight.
+    assert check["refined_cells"] == 8 * coarse_cells
+    assert check["relative_change"]["T_avg"] < 1.0e-10
+
+    # The refined 3D run keeps its facet tags: the interface average still exists.
+    assert (tmp_path / "refined" / "refinement_check" / "manifest.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 8. Adapter contract: protocol, registry and spec validation
 # ---------------------------------------------------------------------------
 
 

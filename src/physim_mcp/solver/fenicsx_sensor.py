@@ -63,7 +63,6 @@ from __future__ import annotations
 
 import json
 import math
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -549,9 +548,11 @@ class _MixedDomainRun:
         self.warnings: list[str] = []
         self.time = 0.0
         self.step_count = 0
-        self._petsc_prefix = f"physim_{self.run_id}_{uuid.uuid4().hex[:6]}_"
+        self._solve_counter = 0
+        self._petsc_prefix = self._make_petsc_prefix()
         self._frame_times: list[float] = []
         self._frame_values: dict[str, list[np.ndarray]] = {}
+        self._dof_extrema: dict[str, tuple[float, float]] = {}
         self._scalar_history: dict[str, list[float]] = {}
         self._observable_history: list[dict[str, float]] = []
         self._conservation_history: list[dict[str, float]] = []
@@ -567,6 +568,25 @@ class _MixedDomainRun:
         self._theta_now: dict[str, float] = {}
         self._theta_prev: dict[str, float] = {}
         self._setup()
+
+    # -- deterministic PETSc option prefix -------------------------------
+    def _make_petsc_prefix(self) -> str:
+        """PETSc options prefix that is identical on every rank.
+
+        A ``uuid4()`` generated per rank made the SNES options DB disagree
+        between ranks; the prefix is now derived from the (rank-independent)
+        plan run id plus a per-solve counter that advances identically because
+        every rank builds the same solver sequence.
+        """
+        counter = int(self._solve_counter)
+        self._solve_counter = counter + 1
+        prefix = f"physim_{_sanitize_prefix(self.run_id)}_{counter}_"
+        gathered = list(self.comm.allgather(prefix))
+        if len(set(gathered)) != 1:  # pragma: no cover - structural guard
+            raise RuntimeError(
+                f"PETSc option prefixes differ across MPI ranks: {gathered}"
+            )
+        return prefix
 
     # -- setup -----------------------------------------------------------
     def _setup(self) -> None:
@@ -813,7 +833,7 @@ class _MixedDomainRun:
     # -- scalar blocks ---------------------------------------------------
     def _build_scalar_couplings(self) -> None:
         self.scalar_couplings: list[dict[str, Any]] = []
-        self.point_functionals: dict[str, _PointFunctional] = {}
+        self.point_functionals: dict[tuple[str, float], _PointFunctional] = {}
         for index, block in enumerate(self.bundle.scalar_ode_blocks):
             coupling: dict[str, Any] = {
                 "block": block,
@@ -892,7 +912,8 @@ class _MixedDomainRun:
         ``allreduce``-based point value both exact and free of double counting
         (and keeps every collective call on all ranks).
         """
-        cached = self.point_functionals.get(name)
+        cache_key = (str(name), round(float(coordinate), 12))
+        cached = self.point_functionals.get(cache_key)
         if cached is not None:
             return cached
         mesh = space.mesh
@@ -956,18 +977,33 @@ class _MixedDomainRun:
             weights=np.asarray(weights, dtype=float),
             local_weights=local_weights,
         )
-        self.point_functionals[name] = functional
+        self.point_functionals[cache_key] = functional
         return functional
 
     # -- scalar closure evaluation ---------------------------------------
-    def _scalar_values(self, thetas: Sequence[float]) -> dict[str, Any]:
+    def _scalar_values(self, thetas: Sequence[float]) -> dict[str, dict[str, Any]]:
+        """Point values for *each* scalar block, keyed by block name.
+
+        The generated closures look fields up by plain name, so a single shared
+        dict would let a block that samples the field at another coordinate
+        overwrite this block's value (two species at two points then read the
+        same location).
+        """
+        base = [float(value) for value in thetas]
+        return {
+            coupling["block"].name: self._scalar_values_for(coupling, base)
+            for coupling in self.scalar_couplings
+        }
+
+    def _scalar_values_for(
+        self, coupling: dict[str, Any], thetas: Sequence[float]
+    ) -> dict[str, Any]:
         values: dict[str, Any] = {}
-        for coupling in self.scalar_couplings:
-            for name, functional in coupling["functionals"].items():
-                value = functional.value(self.functions[name], self.comm)
-                values[name] = value
-                values[f"{name}__plus"] = value
-                values[f"{name}__minus"] = value
+        for name, functional in coupling["functionals"].items():
+            value = functional.value(self.functions[name], self.comm)
+            values[name] = value
+            values[f"{name}__plus"] = value
+            values[f"{name}__minus"] = value
         for name, value in zip(self._theta_names(), thetas):
             values[name] = float(value)
         return values
@@ -982,17 +1018,15 @@ class _MixedDomainRun:
     def _scalar_storage_scale(self, coupling: dict[str, Any]) -> float:
         return coupling["gamma_max"] if coupling["block"].representation == "coverage" else 1.0
 
-    def _scalar_residual(
+    def _scalar_residual_with_values(
         self,
         coupling: dict[str, Any],
+        values: dict[str, Any],
         thetas: Sequence[float],
-        overrides: dict[str, float] | None = None,
     ) -> float:
+        """Scalar-block residual from an already evaluated ``values`` dict."""
         block = coupling["block"]
         index = coupling["theta_index"]
-        values = self._scalar_values(thetas)
-        if overrides:
-            values.update(overrides)
         rate = float(block.rate_fn(values))
         flux = self._scalar_flux(values, coupling)
         scale = self._scalar_storage_scale(coupling)
@@ -1005,35 +1039,70 @@ class _MixedDomainRun:
             )
         return float(storage - (scale * rate + flux))
 
-    def _scalar_derivatives(
-        self, coupling: dict[str, Any], thetas: Sequence[float]
-    ) -> tuple[float, dict[str, float]]:
+    def _scalar_residual(
+        self,
+        coupling: dict[str, Any],
+        thetas: Sequence[float],
+        overrides: dict[str, float] | None = None,
+    ) -> float:
+        values = self._scalar_values_for(coupling, thetas)
+        if overrides:
+            values.update(overrides)
+        return self._scalar_residual_with_values(coupling, values, thetas)
+
+    def _scalar_jacobian_block(
+        self, thetas: Sequence[float]
+    ) -> tuple[np.ndarray, list[dict[str, float]]]:
+        """Full ``dF_row_i / dtheta_j`` block plus per-row point-field derivatives.
+
+        Every scalar row is differentiated with respect to every scalar unknown
+        (competitive adsorption couples ``theta_1`` and ``theta_2``), and the
+        coupling of each row to the point value of every bulk field is returned
+        so the caller can insert the dense column entries.
+        """
         base = [float(value) for value in thetas]
-        index = coupling["theta_index"]
-        step = 1.0e-7 * max(1.0, abs(base[index]))
-        plus = list(base)
-        plus[index] += step
-        minus = list(base)
-        minus[index] -= step
-        dtheta = (self._scalar_residual(coupling, plus) - self._scalar_residual(coupling, minus)) / (
-            2.0 * step
-        )
-        values = self._scalar_values(base)
-        derivatives: dict[str, float] = {}
-        for name in coupling["functionals"]:
-            value = float(values.get(name, 0.0))
-            delta = 1.0e-7 * max(1.0, abs(value))
-            overrides = {name: value, f"{name}__plus": value, f"{name}__minus": value}
-            high = dict(overrides)
-            low = dict(overrides)
-            for key in overrides:
-                high[key] = value + delta
-                low[key] = value - delta
-            derivatives[name] = (
-                self._scalar_residual(coupling, base, high)
-                - self._scalar_residual(coupling, base, low)
-            ) / (2.0 * delta)
-        return dtheta, derivatives
+        n_scalar = len(self.scalar_couplings)
+        matrix = np.zeros((n_scalar, n_scalar), dtype=float)
+        values_base = self._scalar_values(base)
+        for column in range(n_scalar):
+            step = 1.0e-7 * max(1.0, abs(base[column]))
+            plus = list(base)
+            plus[column] += step
+            minus = list(base)
+            minus[column] -= step
+            values_plus = self._scalar_values(plus)
+            values_minus = self._scalar_values(minus)
+            for row, coupling in enumerate(self.scalar_couplings):
+                block_name = coupling["block"].name
+                high = self._scalar_residual_with_values(
+                    coupling, values_plus[block_name], plus
+                )
+                low = self._scalar_residual_with_values(
+                    coupling, values_minus[block_name], minus
+                )
+                matrix[row, column] = (high - low) / (2.0 * step)
+        field_derivatives: list[dict[str, float]] = []
+        for coupling in self.scalar_couplings:
+            derivatives: dict[str, float] = {}
+            row_values = values_base[coupling["block"].name]
+            for name in coupling["functionals"]:
+                value = float(row_values.get(name, 0.0))
+                delta = 1.0e-7 * max(1.0, abs(value))
+                high = self._scalar_residual_with_values(
+                    coupling,
+                    {**row_values, name: value + delta, f"{name}__plus": value + delta,
+                     f"{name}__minus": value + delta},
+                    base,
+                )
+                low = self._scalar_residual_with_values(
+                    coupling,
+                    {**row_values, name: value - delta, f"{name}__plus": value - delta,
+                     f"{name}__minus": value - delta},
+                    base,
+                )
+                derivatives[name] = (high - low) / (2.0 * delta)
+            field_derivatives.append(derivatives)
+        return matrix, field_derivatives
 
     # -- solver selection ------------------------------------------------
     def _classify_solver_path(self) -> None:
@@ -1155,8 +1224,8 @@ class _MixedDomainRun:
         if self.scalar_couplings:
             area = float(self.context.area_scale)
             thetas = self._theta_values()
-            rich = self._scalar_values(thetas)
             for coupling in self.scalar_couplings:
+                rich = self._scalar_values_for(coupling, thetas)
                 block = coupling["block"]
                 scale = self._scalar_storage_scale(coupling)
                 theta = float(self._theta_now[block.name])
@@ -1167,6 +1236,13 @@ class _MixedDomainRun:
         return values
 
     def _field_statistics(self) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, Any]]]:
+        """Per-field extrema plus the bounds audit.
+
+        ``bounds_violations[...]["violated"]`` (and ``negative``/``above_one``)
+        are based on the **run-wide** extrema, so a transient excursion that
+        recovers before the end of the run is still reported.  ``final_min`` /
+        ``final_max`` keep describing the last accepted state.
+        """
         stats: dict[str, dict[str, float]] = {}
         violations: dict[str, dict[str, Any]] = {}
         tolerance = float(self.options.get("bounds_tolerance", 1e-9))
@@ -1181,59 +1257,83 @@ class _MixedDomainRun:
             local_max = float(values.max()) if values.size else -math.inf
             final_min = float(self.comm.allreduce(local_min, op=MPI.MIN))
             final_max = float(self.comm.allreduce(local_max, op=MPI.MAX))
-            total = float(self.comm.allreduce(float(values.sum()) if values.size else 0.0, op=MPI.SUM))
-            count = int(self.comm.allreduce(int(values.size), op=MPI.SUM))
+            index_map = function.function_space.dofmap.index_map
+            n_owned = int(index_map.size_local) * int(
+                function.function_space.dofmap.index_map_bs
+            )
+            owned = values[:n_owned]  # ghosts must never be double counted
+            total = float(
+                self.comm.allreduce(float(owned.sum()) if owned.size else 0.0, op=MPI.SUM)
+            )
+            count = int(self.comm.allreduce(int(owned.size), op=MPI.SUM))
+            run_min, run_max = self._dof_extrema.get(name, (final_min, final_max))
             stats[name] = {
                 "final_min": final_min,
                 "final_max": final_max,
                 "final_mean": total / count if count else 0.0,
+                "run_min": float(run_min),
+                "run_max": float(run_max),
             }
-            negative = final_min < -tolerance
-            above_one = name in coverage_fields and final_max > 1.0 + tolerance
-            # Every bounded field is audited (``violated`` distinguishes a real
-            # violation from a clean field) and violations are never clipped.
+            negative = float(run_min) < -tolerance
+            above_one = name in coverage_fields and float(run_max) > 1.0 + tolerance
             violations[name] = {
                 "field": name,
                 "kind": "coverage" if name in coverage_fields else "concentration",
                 "final_min": final_min,
                 "final_max": final_max,
+                "run_min": float(run_min),
+                "run_max": float(run_max),
                 "tolerance": tolerance,
                 "negative": bool(negative),
                 "above_one": bool(above_one),
+                "final_negative": bool(final_min < -tolerance),
+                "final_above_one": bool(
+                    name in coverage_fields and final_max > 1.0 + tolerance
+                ),
                 "violated": bool(negative or above_one),
             }
         for name, values in self._scalar_history.items():
             if not values:
                 continue
             final = float(values[-1])
+            run_min = float(min(values))
+            run_max = float(max(values))
             stats[name] = {
                 "final_min": final,
                 "final_max": final,
                 "final_mean": final,
-                "run_min": float(min(values)),
-                "run_max": float(max(values)),
+                "run_min": run_min,
+                "run_max": run_max,
             }
             coverage = name in coverage_fields
-            negative = final < -tolerance
-            above_one = coverage and final > 1.0 + tolerance
+            negative = run_min < -tolerance
+            above_one = coverage and run_max > 1.0 + tolerance
             violations[name] = {
                 "field": name,
                 "kind": "coverage" if coverage else "concentration",
                 "final_min": final,
                 "final_max": final,
+                "run_min": run_min,
+                "run_max": run_max,
                 "tolerance": tolerance,
                 "negative": bool(negative),
                 "above_one": bool(above_one),
+                "final_negative": bool(final < -tolerance),
+                "final_above_one": bool(coverage and final > 1.0 + tolerance),
                 "violated": bool(negative or above_one),
             }
         for name, frames in self._frame_values.items():
-            if not frames:
+            if name in stats or not frames:
                 continue
             concatenated = np.concatenate([np.asarray(frame) for frame in frames])
             if concatenated.size:
-                stats.setdefault(name, {})
-                stats[name]["run_min"] = float(concatenated.min())
-                stats[name]["run_max"] = float(concatenated.max())
+                stats[name] = {
+                    "final_min": float(concatenated[-len(frames[-1]):].min()),
+                    "final_max": float(concatenated[-len(frames[-1]):].max()),
+                    "final_mean": float(np.mean(frames[-1])),
+                    "run_min": float(concatenated.min()),
+                    "run_max": float(concatenated.max()),
+                }
         return stats, violations
 
     def _observables(self) -> dict[str, float]:
@@ -1286,6 +1386,16 @@ class _MixedDomainRun:
             self._frame_values.setdefault(name, []).append(
                 self._vertex_values(function, group)
             )
+            # Run-wide extrema over the *dofs* (not just the vertices), which is
+            # what the bounds audit must use: a P2 interior dof can violate a
+            # bound that no vertex shows.
+            values = np.asarray(function.x.array, dtype=float)
+            low = float(values.min()) if values.size else math.inf
+            high = float(values.max()) if values.size else -math.inf
+            low = float(self.comm.allreduce(low, op=MPI.MIN))
+            high = float(self.comm.allreduce(high, op=MPI.MAX))
+            previous = self._dof_extrema.get(name, (math.inf, -math.inf))
+            self._dof_extrema[name] = (min(previous[0], low), max(previous[1], high))
         for coupling in self.scalar_couplings:
             name = coupling["block"].name
             self._scalar_history[name].append(float(self._theta_now[name]))
@@ -1296,21 +1406,20 @@ class _MixedDomainRun:
         mesh = group.mesh
         tdim = int(mesh.topology.dim)
         vertex_map = mesh.topology.index_map(0)
-        n_owned = int(vertex_map.size_local)
-        if n_owned == 0:
+        n_vertices = int(vertex_map.size_local) + int(vertex_map.num_ghosts)
+        if n_vertices == 0:
             return np.empty(0, dtype=float)
-        geometry = mesh.geometry
-        coordinates = np.asarray(geometry.x)[:n_owned, : int(geometry.dim)]
+        coordinates = _vertex_coordinates(mesh)
         mesh.topology.create_connectivity(tdim, 0)
         cell_vertices = mesh.topology.connectivity(tdim, 0)
         cell_map = mesh.topology.index_map(tdim)
-        vertex_to_cell = np.full(n_owned, -1, dtype=np.int32)
+        vertex_to_cell = np.full(n_vertices, -1, dtype=np.int32)
         for cell in range(int(cell_map.size_local + cell_map.num_ghosts)):
             for vertex in cell_vertices.links(cell):
-                if vertex < n_owned and vertex_to_cell[vertex] < 0:
+                if vertex < n_vertices and vertex_to_cell[vertex] < 0:
                     vertex_to_cell[vertex] = cell
         usable = np.flatnonzero(vertex_to_cell >= 0)
-        values = np.zeros(n_owned, dtype=float)
+        values = np.zeros(n_vertices, dtype=float)
         if usable.size:
             # ``Function.eval`` always wants three coordinates, even for 1D/2D meshes.
             points = np.zeros((usable.size, 3), dtype=coordinates.dtype)
@@ -1338,6 +1447,22 @@ class _MixedDomainRun:
         except SolverNotConvergedError as error:
             self._write_failure_manifest(error)
             raise
+        except Exception as error:  # noqa: BLE001 - the manifest must always be written
+            failure = SolverNotConvergedError(
+                f"simulation failed: {type(error).__name__}: {error}",
+                run_id=self.run_id,
+                mode=self.mode,
+                diagnostics={
+                    "converged": False,
+                    "solver_path": self.solver_path,
+                    "steps": self._step_records,
+                    "rollbacks": self._rollbacks,
+                    "exception": type(error).__name__,
+                    "message": str(error),
+                },
+            )
+            self._write_failure_manifest(failure)
+            raise failure from error
         self.refinement = self._refinement_check()
         return self._finish()
 
@@ -1378,8 +1503,24 @@ class _MixedDomainRun:
         self._emit("transient", progress=0.2, step=0, time=0.0, message="starting transient solve")
         while time < self.t_end - 1.0e-12 * max(1.0, self.t_end):
             if step >= max_steps:
-                self.warnings.append(f"stopped after max_steps={max_steps} before t_end")
-                break
+                # A run that stops before t_end is *not* a successful run.
+                raise SolverNotConvergedError(
+                    f"Transient solve hit max_steps={max_steps} at t={time:.6g} before "
+                    f"t_end={self.t_end:.6g}",
+                    run_id=self.run_id,
+                    mode=self.mode,
+                    diagnostics={
+                        "converged": False,
+                        "snes_converged_reason": self._last_reason,
+                        "newton_residual": self._last_residual,
+                        "solver_path": self.solver_path,
+                        "steps": self._step_records,
+                        "rollbacks": self._rollbacks,
+                        "max_steps": max_steps,
+                        "reached_time": float(time),
+                        "t_end": float(self.t_end),
+                    },
+                )
             dt_step = min(dt, self.t_end - time)
             halvings = 0
             while True:
@@ -1477,10 +1618,144 @@ class _MixedDomainRun:
             balances["total_inventory_balance"] = total_raw / max(total_scale, 1.0e-300)
         return balances, raw_by_species, scale_by_species
 
-    def _kpis(self, metrics: dict[str, float]) -> dict[str, float]:
+    # -- spatial averages used by the sensor KPIs ------------------------
+    def _measure_for_domains(self, domains: Sequence[str]) -> Any | None:
+        names = [str(name) for name in domains if str(name).strip()]
+        if not names:
+            return self.topology.dx_parent
+        measure = None
+        for name in names:
+            tag = self.topology.cell_tag_ids.get(name)
+            if tag is None:
+                continue
+            part = self.topology.dx_parent(int(tag))
+            measure = part if measure is None else measure + part
+        return measure
+
+    def _average_over(self, function: Any, measure: Any) -> float | None:
+        """Spatial average of ``function`` over ``measure`` (weighted)."""
+        weight = self._geometry_weight(measure)
+        area = self._assemble(ufl.as_ufl(1.0) * weight * measure)
+        if abs(area) <= 0.0:
+            return None
+        return self._assemble(function * weight * measure) / area
+
+    def _surface_average(self, name: str) -> float | None:
+        """``θ̄_k`` = ∫θ_k dΓ / |Γ_k| for a mesh surface species."""
+        function = self.functions.get(name)
+        if function is None:
+            return None
+        field_spec = next(
+            (item for item in self.spec.surface_fields if item.name == name), None
+        )
+        region = field_spec.interface if field_spec is not None else name
+        measure = self.topology.dS_interfaces.get(region)
+        if measure is None:
+            surface = self.topology.surfaces.get(region)
+            if surface is None:
+                return None
+            measure = surface.dx
+        return self._average_over(function, measure)
+
+    def _volume_average(self, name: str) -> float | None:
+        """``c̄_k`` = ∫c_k dΩ / |Ω_k| for a bulk field."""
+        function = self.functions.get(name)
+        field_spec = next(
+            (item for item in self.spec.bulk_fields if item.name == name), None
+        )
+        if function is None or field_spec is None:
+            return None
+        measure = self._measure_for_domains(field_spec.domains)
+        if measure is None:
+            return None
+        return self._average_over(function, measure)
+
+    def _surface_species_names(self) -> list[str]:
+        return [
+            field_spec.name
+            for field_spec in self.spec.surface_fields
+            if field_spec.name in self.functions or field_spec.name in self._scalar_history
+        ]
+
+    # -- KPI helpers -----------------------------------------------------
+    @staticmethod
+    def _time_at_fraction(
+        series: np.ndarray, times: Sequence[float], fraction: float
+    ) -> float | None:
+        """Time the series first reaches ``fraction`` of its total excursion.
+
+        Returns ``None`` when the series is flat (``|ΔS| <= 1e-15``) or never
+        reaches the threshold - a response time must never be invented.
+        """
+        if series.size < 2:
+            return None
+        initial = float(series[0])
+        change = float(series[-1]) - initial
+        if abs(change) <= 1.0e-15:
+            return None
+        target = initial + fraction * change
+        sign = 1.0 if change > 0.0 else -1.0
+        reached = (series - target) * sign >= 0.0
+        if not bool(reached.any()):
+            return None
+        first = int(np.argmax(reached))
+        if first == 0:
+            return float(times[0])
+        low, high = float(series[first - 1]), float(series[first])
+        t_low, t_high = float(times[first - 1]), float(times[first])
+        if high == low:
+            return t_high
+        return float(t_low + (target - low) / (high - low) * (t_high - t_low))
+
+    @staticmethod
+    def _recovery_time(series: np.ndarray, times: Sequence[float]) -> float | None:
+        """Time to fall back within 10 % of the baseline after the peak.
+
+        ``None`` when the signal never leaves the baseline or never recovers
+        (e.g. a monotonic rise to equilibrium has no recovery phase).
+        """
+        if series.size < 2:
+            return None
+        initial = float(series[0])
+        deviations = np.abs(series - initial)
+        peak_index = int(np.argmax(deviations))
+        if peak_index >= series.size - 1:
+            return None
+        deviation = float(series[peak_index]) - initial
+        if abs(deviation) <= 1.0e-15:
+            return None
+        target = initial + 0.1 * deviation
+        sign = 1.0 if deviation > 0.0 else -1.0
+        tail = series[peak_index:]
+        recovered = np.flatnonzero((tail - target) * sign <= 0.0)
+        if not recovered.size:
+            return None
+        first = peak_index + int(recovered[0])
+        if first == 0:
+            return float(times[0])
+        low, high = float(series[first - 1]), float(series[first])
+        t_low, t_high = float(times[first - 1]), float(times[first])
+        if high == low:
+            return t_high
+        return float(t_low + (target - low) / (high - low) * (t_high - t_low))
+
+    def _scalar_jacobian_diagnostics(self) -> dict[str, Any]:
+        """The converged scalar Jacobian block (row i = dF_i/dtheta_j)."""
+        if not self.scalar_couplings:
+            return {}
+        matrix, _derivatives = self._scalar_jacobian_block(self._theta_values())
+        return {
+            "names": [coupling["block"].name for coupling in self.scalar_couplings],
+            "matrix": [[float(value) for value in row] for row in matrix],
+        }
+
+    def _run_kpis(self, metrics: dict[str, float]) -> tuple[dict[str, float], dict[str, Any]]:
+        """Sensor KPIs plus the diagnostics explaining which ones are undefined."""
         kpis: dict[str, float] = {}
+        details: dict[str, Any] = {}
+        unavailable: list[str] = []
         history = self._observable_history
-        times = self._frame_times
+        times = list(self._frame_times)
         primary: str | None = None
         for name, entry in self.bundle.observables.items():
             if entry.get("kind") == "boundary_flux":
@@ -1488,63 +1763,144 @@ class _MixedDomainRun:
                 break
         if primary is None and history and history[0]:
             primary = next(iter(history[0]))
+        scalar_primary: str | None = None
+        if primary is None and self._scalar_history:
+            scalar_primary = next(iter(self._scalar_history))
         for name in (history[0] if history else {}):
             series = np.asarray([record.get(name, math.nan) for record in history], dtype=float)
-            if not np.all(np.isfinite(series)) or series.size == 0:
+            if series.size == 0 or not np.all(np.isfinite(series)):
                 continue
             initial = float(series[0])
             final = float(series[-1])
+            peak_index = int(np.argmax(np.abs(series - initial)))
             kpis[f"{name}_initial"] = initial
             kpis[f"{name}_final"] = final
             kpis[f"{name}_delta"] = final - initial
-            peak_index = int(np.argmax(np.abs(series - initial)))
             kpis[f"{name}_peak"] = float(series[peak_index])
-            change = final - initial
-            if abs(change) > 0.0 and series.size > 1:
-                target = initial + 0.9 * change
-                crossing = np.flatnonzero((series - target) * np.sign(change) >= 0.0)
-                kpis[f"{name}_t90"] = (
-                    float(times[int(crossing[0])]) if crossing.size else float(times[-1])
-                )
-            if 0 < peak_index < series.size - 1:
-                deviation = float(series[peak_index]) - initial
-                if abs(deviation) > 0.0:
-                    tail = series[peak_index:] - (initial + 0.1 * deviation)
-                    recovered = np.flatnonzero(tail * np.sign(deviation) <= 0.0)
-                    if recovered.size:
-                        kpis[f"{name}_recovery_time"] = float(
-                            times[peak_index + int(recovered[0])]
-                        )
+            t90 = self._time_at_fraction(series, times, 0.9)
+            if t90 is None:
+                unavailable.append(f"{name}_t90")
+            else:
+                kpis[f"{name}_t90"] = t90
+            recovery = self._recovery_time(series, times)
+            if recovery is None:
+                unavailable.append(f"{name}_recovery_time")
+            else:
+                kpis[f"{name}_recovery_time"] = recovery
+        # 0D point species: the scalar trace is the sensor signal, so it gets the
+        # same response-time treatment as an observable.
         for name, values in self._scalar_history.items():
-            if values:
-                kpis[f"theta_bar_{name}"] = float(values[-1])
+            if len(values) < 2:
+                unavailable.append(f"scalar_{name}_t90")
+                continue
+            series = np.asarray(values, dtype=float)
+            frame_times = times[: series.size]
+            initial = float(series[0])
+            final = float(series[-1])
+            kpis[f"scalar_{name}_initial"] = initial
+            kpis[f"scalar_{name}_final"] = final
+            kpis[f"scalar_{name}_delta"] = final - initial
+            kpis[f"scalar_{name}_peak"] = float(series[int(np.argmax(np.abs(series - initial)))])
+            t90 = self._time_at_fraction(series, frame_times, 0.9)
+            if t90 is None:
+                unavailable.append(f"scalar_{name}_t90")
+            else:
+                kpis[f"scalar_{name}_t90"] = t90
+            recovery = self._recovery_time(series, frame_times)
+            if recovery is None:
+                unavailable.append(f"scalar_{name}_recovery_time")
+            else:
+                kpis[f"scalar_{name}_recovery_time"] = recovery
+        # Surface coverage means: 1D 0D-point species and 2D/3D facet species.
+        theta_bar: dict[str, float] = {}
+        for name in self._surface_species_names():
+            if name in self._scalar_history and self._scalar_history[name]:
+                value = float(self._scalar_history[name][-1])
+            else:
+                value = self._surface_average(name)
+            if value is None:
+                unavailable.append(f"theta_bar_{name}")
+                continue
+            theta_bar[name] = float(value)
+            kpis[f"theta_bar_{name}"] = float(value)
         thermal_frames = self._frame_values.get("T", [])
         if thermal_frames:
             initial = float(np.mean(thermal_frames[0])) if thermal_frames[0].size else 0.0
             peaks = [float(np.max(frame)) for frame in thermal_frames if frame.size]
             if peaks:
                 kpis["peak_delta_T_max"] = max(peaks) - initial
-        surface_names = list(self._scalar_history) + [
-            field_spec.name
-            for field_spec in self.spec.surface_fields
-            if self.spec.dimension >= 2 and field_spec.name in self._frame_values
+        # Selectivity: pairwise ratios across surfaces, bulk species and signals.
+        selectivity: dict[str, float] = {}
+        names = list(theta_bar)
+        for left in range(len(names)):
+            for right in range(left + 1, len(names)):
+                denominator = theta_bar[names[right]]
+                if abs(denominator) > 0.0:
+                    selectivity[f"surface:{names[left]}_over_{names[right]}"] = (
+                        theta_bar[names[left]] / denominator
+                    )
+        bulk_means: dict[str, float] = {}
+        for field_spec in self.spec.bulk_fields:
+            value = self._volume_average(field_spec.name)
+            if value is not None:
+                bulk_means[field_spec.name] = float(value)
+        bulk_names = list(bulk_means)
+        for left in range(len(bulk_names)):
+            for right in range(left + 1, len(bulk_names)):
+                denominator = bulk_means[bulk_names[right]]
+                if abs(denominator) > 0.0:
+                    selectivity[f"bulk:{bulk_names[left]}_over_{bulk_names[right]}"] = (
+                        bulk_means[bulk_names[left]] / denominator
+                    )
+        signal_names = [
+            name
+            for name in (history[-1] if history else {})
+            if f"{name}_final" in kpis
         ]
-        coverages = {
-            name: float(np.mean(self._frame_values[name][-1]))
-            for name in surface_names
-            if self._frame_values.get(name) and self._frame_values[name][-1].size
-        }
-        if coverages:
-            total = sum(abs(value) for value in coverages.values())
-            kpis["selectivity"] = float(next(iter(coverages.values())) / total) if total else 0.0
+        for left in range(len(signal_names)):
+            for right in range(left + 1, len(signal_names)):
+                denominator = kpis[f"{signal_names[right]}_final"]
+                if abs(denominator) > 0.0:
+                    selectivity[f"signal:{signal_names[left]}_over_{signal_names[right]}"] = (
+                        kpis[f"{signal_names[left]}_final"] / denominator
+                    )
+        if selectivity:
+            kpis["selectivity"] = next(iter(selectivity.values()))
+        if scalar_primary is not None:
+            kpis["S_inf"] = kpis.get(f"scalar_{scalar_primary}_final", math.nan)
+            for source, target in (
+                (f"scalar_{scalar_primary}_t90", "t_90"),
+                (f"scalar_{scalar_primary}_recovery_time", "recovery_time"),
+            ):
+                if source in kpis:
+                    kpis[target] = kpis[source]
+                else:
+                    unavailable.append(target)
         if primary is not None:
             kpis["S_inf"] = kpis.get(f"{primary}_final", math.nan)
-            kpis["t_90"] = kpis.get(f"{primary}_t90", math.nan)
-            kpis["recovery_time"] = kpis.get(f"{primary}_recovery_time", math.nan)
+            if f"{primary}_t90" in kpis:
+                kpis["t_90"] = kpis[f"{primary}_t90"]
+            else:
+                unavailable.append("t_90")
+            if f"{primary}_recovery_time" in kpis:
+                kpis["recovery_time"] = kpis[f"{primary}_recovery_time"]
+            else:
+                unavailable.append("recovery_time")
         kpis.update(
             {name: value for name, value in metrics.items() if name.startswith("observable_")}
         )
-        return {key: float(value) for key, value in kpis.items() if math.isfinite(float(value))}
+        details["unavailable_kpis"] = sorted(set(unavailable))
+        details["selectivity_ratios"] = {
+            name: float(value) for name, value in selectivity.items()
+        }
+        details["theta_bar"] = theta_bar
+        details["bulk_means"] = bulk_means
+        cleaned = {
+            key: float(value)
+            for key, value in kpis.items()
+            if isinstance(value, (int, float)) and math.isfinite(float(value))
+        }
+        return cleaned, details
 
     def _finish(self) -> SimulationResult:
         balances, raw_balances, _scales = self._species_balances()
@@ -1568,7 +1924,7 @@ class _MixedDomainRun:
                 "relative_change": (final - initial) / abs(initial) if initial else 0.0,
             }
             metrics["thermal_inventory_final"] = final
-        kpis = self._kpis(metrics)
+        kpis, kpi_details = self._run_kpis(metrics)
         diagnostics: dict[str, Any] = {
             "solver_path": self.solver_path,
             "solver": {
@@ -1628,6 +1984,9 @@ class _MixedDomainRun:
                 "cell_tags": dict(self.topology.cell_tag_ids),
                 "facet_tags": dict(self.topology.facet_tag_ids),
             },
+            "scalar_jacobian": self._scalar_jacobian_diagnostics(),
+            "selectivity_ratios": kpi_details["selectivity_ratios"],
+            "kpi_details": kpi_details,
             "refinement_check": self.refinement,
             "warnings": list(self.warnings),
         }
@@ -1753,20 +2112,17 @@ class _MixedDomainRun:
         """Re-solve the same model on a uniformly refined mesh (opt-in).
 
         Controlled by ``solver_options["refinement_check"]``.  The refined mesh
-        is built in memory: cell tags come from ``dolfinx.mesh.refine``'s parent
-        map and facet tags are transferred geometrically (a refined facet is a
-        sub-entity of exactly one parent facet).  The return value is a plain
-        report; a skipped or unsupported check never fails the run.
+        is built in memory: ``dolfinx.mesh.refine`` supplies the parent cell *and*
+        parent facet maps (1D..3D), so both tag arrays are transferred with
+        ``dolfinx.mesh.transfer_meshtag``.  In 1D DOLFINx cannot compute parent
+        facets, so facet (point) tags are transferred geometrically instead - a
+        refined point lies on exactly one parent point.  The return value is a
+        plain report; a skipped or failed check never fails the run.
         """
         if not bool(self.options.get("refinement_check")):
             return {
                 "performed": False,
                 "reason": "disabled (set solver_options['refinement_check']=True)",
-            }
-        if int(self.topology.dimension) >= 3:
-            return {
-                "performed": False,
-                "reason": "facet-tag transfer is implemented for 1D and 2D meshes only",
             }
         try:
             mesh_input = self._refined_mesh_input()
@@ -1827,6 +2183,12 @@ class _MixedDomainRun:
         mesh = self.mesh
         tdim = int(mesh.topology.dim)
         mesh.topology.create_connectivity(tdim, tdim - 1)
+        if tdim >= 2:
+            # ``refine`` splits edges: it needs the edge index map and (in 3D)
+            # the cell-edge connectivity to be present on the parent mesh.
+            mesh.topology.create_entities(1)
+            mesh.topology.create_connectivity(tdim, 1)
+            mesh.topology.create_connectivity(1, 0)
         if tdim == 1:
             # DOLFINx cannot compute parent facets in 1D; facets are points, so
             # the geometric transfer below is exact.
@@ -1872,14 +2234,15 @@ class _MixedDomainRun:
         refined_points = refined.topology.connectivity(fdim, 0)
         n_facets = int(refined.topology.index_map(fdim).size_local)
         gdim = int(refined.geometry.dim)
-        coordinates = np.asarray(refined.geometry.x)
+        coordinates = _vertex_coordinates(refined)
         midpoints = np.zeros((n_facets, 3))
         for facet in range(n_facets):
             midpoints[facet, :gdim] = coordinates[refined_points.links(facet), :gdim].mean(axis=0)
         candidates = dolfinx.geometry.compute_closest_entity(
             tree, midpoint_tree, mesh, midpoints
         )
-        bounding = np.asarray(mesh.geometry.x)[:, :gdim]
+        parent_coordinates = _vertex_coordinates(mesh)
+        bounding = parent_coordinates[:, :gdim]
         extent = float(np.linalg.norm(bounding.max(axis=0) - bounding.min(axis=0)))
         tolerance = 1.0e-9 * max(extent, 1.0e-30)
         values = np.zeros(n_facets, dtype=np.int32)
@@ -1887,7 +2250,12 @@ class _MixedDomainRun:
             if candidate < 0:
                 continue
             if self._point_on_parent_facet(
-                parent_points, int(candidate), midpoints[facet], gdim, tolerance
+                parent_points,
+                int(candidate),
+                midpoints[facet],
+                gdim,
+                tolerance,
+                parent_coordinates,
             ):
                 values[facet] = int(self.topology.facet_tag_values[int(candidate)])
         keep = np.flatnonzero(values != 0).astype(np.int32)
@@ -1900,9 +2268,15 @@ class _MixedDomainRun:
         point: np.ndarray,
         gdim: int,
         tolerance: float,
+        parent_coordinates: np.ndarray | None = None,
     ) -> bool:
         """True when ``point`` lies on the geometric parent facet."""
-        coords = [np.asarray(self.mesh.geometry.x[int(v), :gdim]) for v in connectivity.links(facet)]
+        coordinates = (
+            _vertex_coordinates(self.mesh)
+            if parent_coordinates is None
+            else parent_coordinates
+        )
+        coords = [np.asarray(coordinates[int(v), :gdim]) for v in connectivity.links(facet)]
         if len(coords) == 1:  # 1D: the facet is a point
             return abs(float(point[0] - coords[0][0])) <= tolerance
         if len(coords) == 2:  # 2D: the facet is a segment
@@ -2029,12 +2403,12 @@ class _MixedDomainRun:
         mesh = group.mesh
         tdim = int(mesh.topology.dim)
         vertex_map = mesh.topology.index_map(0)
-        n_vertices = int(vertex_map.size_local)
+        # Owned *and* ghost vertices: an owned cell can reference a vertex that
+        # this rank sees only as a ghost, so exporting owned vertices alone would
+        # leave the cell connectivity pointing outside the exported point array.
+        n_vertices = int(vertex_map.size_local) + int(vertex_map.num_ghosts)
         geometry = mesh.geometry
-        coordinates = np.asarray(geometry.x)[:n_vertices, : int(geometry.dim)].copy()
-        vertex_global = np.asarray(
-            vertex_map.local_to_global(np.arange(n_vertices, dtype=np.int32))
-        )
+        coordinates = np.array(_vertex_coordinates(mesh), copy=True)
         mesh.topology.create_connectivity(tdim, 0)
         cell_vertices = mesh.topology.connectivity(tdim, 0)
         cell_map = mesh.topology.index_map(tdim)
@@ -2058,7 +2432,6 @@ class _MixedDomainRun:
             "key": group.key,
             "dimension": int(geometry.dim),
             "coordinates": coordinates,
-            "vertex_global": vertex_global,
             "cells": cells,
             "cell_tags": self._group_cell_tags(group, n_cells),
             "fields": fields,
@@ -2106,6 +2479,35 @@ def _parse_conservation_key(key: str) -> tuple[str, str] | None:
     return None
 
 
+def _sanitize_prefix(value: str) -> str:
+    """Reduce a run id to the alphanumeric+underscore PETSc prefix alphabet."""
+    cleaned = "".join(
+        character if (character.isalnum() or character == "_") else "_"
+        for character in str(value)
+    )
+    return cleaned or "run"
+
+
+def _deterministic_run_id(
+    spec_hash: str, mesh_hash: str, options: dict[str, Any]
+) -> str:
+    """Content-derived run id shared by every rank and every re-preparation.
+
+    ``uuid4()`` was generated per rank, so two ranks could disagree about the
+    run id (and therefore about the PETSc options prefix).  Deriving the id from
+    the plan content keeps it stable; callers that need several runs of the same
+    plan pass distinct ``run_dir`` values (see the docstring of ``prepare_run``).
+    """
+    import hashlib
+
+    payload = json.dumps(
+        {"spec": spec_hash, "mesh": mesh_hash, "options": sorted(options.items())},
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
 def _safe_name(key: str) -> str:
     return "".join(character if character.isalnum() or character in "-_." else "_" for character in key)
 
@@ -2116,42 +2518,123 @@ def _cell_type_name(tdim: int, kind: str) -> str:
     return {1: "interval", 2: "triangle", 3: "tetrahedron"}.get(tdim, "unknown")
 
 
+
+def _vertex_coordinates(mesh: Any) -> np.ndarray:
+    """Physical coordinates of every local topology vertex (owned + ghost).
+
+    DOLFINx numbers *geometry* dofs independently of topology vertices for meshes
+    read through ``dolfinx.io.gmsh``: on a 2-rank run 13 of 149 cells had
+    ``geometry.dofmap[cell] != topology.connectivity(tdim, 0).links(cell)``, so
+    ``geometry.x[vertex]`` returned the coordinate of a different vertex (cells
+    appeared to span two mesh spacings, and the exported archives disagreed with
+    a serial run).  The geometry dofmap is the authoritative cell-to-coordinate
+    map, so coordinates are gathered through it.
+    """
+    gdim = int(mesh.geometry.dim)
+    vertex_map = mesh.topology.index_map(0)
+    n_vertices = int(vertex_map.size_local) + int(vertex_map.num_ghosts)
+    mapping = np.arange(n_vertices, dtype=np.int64)
+    try:
+        dofmaps = getattr(mesh.geometry, "dofmaps", None)
+        gdofmap = np.asarray(
+            dofmaps[0] if dofmaps is not None else mesh.geometry.dofmap, dtype=np.int64
+        )
+    except Exception:  # pragma: no cover - very old/odd geometry
+        gdofmap = np.empty((0, 0), dtype=np.int64)
+    tdim = int(mesh.topology.dim)
+    mesh.topology.create_connectivity(tdim, 0)
+    connectivity = mesh.topology.connectivity(tdim, 0)
+    cell_map = mesh.topology.index_map(tdim)
+    n_cells = int(cell_map.size_local) + int(cell_map.num_ghosts)
+    if n_cells and gdofmap.size:
+        if gdofmap.ndim == 1:  # pragma: no cover - old flat layout
+            gdofmap = gdofmap.reshape(-1, int(connectivity.links(0).size))
+        if gdofmap.shape[0] >= n_cells:
+            offsets = np.asarray(connectivity.offsets)
+            width = int(connectivity.links(0).size) if n_cells else 0
+            uniform = width > 0 and bool(
+                np.all(np.diff(offsets[: n_cells + 1]) == width)
+            )
+            if uniform:
+                vertices = np.asarray(connectivity.array)[: n_cells * width].reshape(
+                    n_cells, width
+                )
+            else:  # pragma: no cover - mixed cell types
+                vertices = np.concatenate(
+                    [connectivity.links(cell) for cell in range(n_cells)]
+                )
+            mapping[vertices.reshape(-1)] = gdofmap[:n_cells].reshape(-1)
+    return np.asarray(mesh.geometry.x)[mapping, :gdim]
+
+
 def _merge_group_payloads(parts: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Merge per-rank mesh parts into one global vertex/cell array set."""
-    vertex_ids = np.concatenate([np.asarray(part["vertex_global"]) for part in parts])
-    coordinates = np.concatenate([np.asarray(part["coordinates"]) for part in parts])
-    order = np.argsort(vertex_ids, kind="stable")
-    sorted_ids = vertex_ids[order]
-    unique_ids, first = np.unique(sorted_ids, return_index=True)
-    points = coordinates[order][first]
+    """Merge per-rank mesh parts into one global vertex/cell array set.
+
+    Vertices are deduplicated **by coordinate**, not by index-map global id: a
+    facet submesh built with ``create_submesh`` does not order its ghost vertices
+    the way ``IndexMap.ghosts`` does (rank 0 reported ghost order ``[10, 9, 11]``
+    for coordinates ``0.00045, 0.0005, 0.00055``), so trusting the local index
+    silently paired neighbouring interface vertices with the wrong points.
+    Mesh vertices are copied verbatim from the parent geometry on every rank, so
+    identical points are bit-identical and an exact coordinate key is safe.
+
+    The merged point array is sorted lexicographically, which makes the archive
+    layout canonical (and therefore directly comparable between a serial and a
+    parallel run).
+    """
+    coordinates = np.concatenate([np.asarray(part["coordinates"], dtype=float) for part in parts])
+    gdim = int(coordinates.shape[1]) if coordinates.ndim == 2 else 0
+    order = np.lexsort(coordinates.T[::-1]) if coordinates.size else np.empty(0, dtype=np.int64)
+    sorted_coordinates = coordinates[order]
+    unique_mask = np.ones(sorted_coordinates.shape[0], dtype=bool)
+    if sorted_coordinates.shape[0] > 1:
+        unique_mask[1:] = np.any(sorted_coordinates[1:] != sorted_coordinates[:-1], axis=1)
+    points = sorted_coordinates[unique_mask]
+    positions = np.cumsum(unique_mask) - 1
+    lookup = np.empty(sorted_coordinates.shape[0], dtype=np.int64)
+    lookup[order] = positions
     cell_parts: list[np.ndarray] = []
     tag_parts: list[np.ndarray] = []
+    field_parts: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    offset = 0
     for part in parts:
+        vertices = np.asarray(part["coordinates"])
+        count = int(vertices.shape[0])
+        local_index = lookup[offset : offset + count]
+        offset += count
         cells = np.asarray(part["cells"])
         if cells.size:
-            mapped = np.searchsorted(unique_ids, cells.reshape(-1))
-            cell_parts.append(mapped.reshape(cells.shape))
+            if int(cells.max()) >= count:  # pragma: no cover - structural guard
+                raise RuntimeError(
+                    "cell connectivity references a vertex that the rank did not "
+                    "export; the gathered point set would be incomplete"
+                )
+            cell_parts.append(local_index[cells.reshape(-1)].reshape(cells.shape))
         tag_parts.append(np.asarray(part["cell_tags"]))
+        for name, frames in part["fields"].items():
+            stacked = np.asarray(frames, dtype=float)
+            if stacked.size:
+                field_parts.setdefault(name, []).append((local_index, stacked))
+            else:
+                field_parts.setdefault(name, [])
     cells = np.concatenate(cell_parts) if cell_parts else np.empty((0, 0), dtype=np.int64)
     tags = np.concatenate(tag_parts) if tag_parts else np.empty(0, dtype=np.int32)
     fields: dict[str, np.ndarray] = {}
-    for part in parts:
-        local_index = np.searchsorted(unique_ids, np.asarray(part["vertex_global"]))
-        for name, frames in part["fields"].items():
-            stacked = np.asarray(frames, dtype=float)
-            if stacked.size == 0:
-                fields.setdefault(name, np.zeros((0, unique_ids.size), dtype=float))
-                continue
-            target = fields.setdefault(
-                name, np.zeros((stacked.shape[0], unique_ids.size), dtype=float)
-            )
+    for name, blocks in field_parts.items():
+        if not blocks:
+            fields[name] = np.zeros((0, points.shape[0]), dtype=float)
+            continue
+        frames = blocks[0][1].shape[0]
+        target = np.zeros((frames, points.shape[0]), dtype=float)
+        for local_index, stacked in blocks:
             target[:, local_index] = stacked
+        fields[name] = target
     return {
         "points": points,
         "cells": cells,
         "cell_tags": tags,
         "fields": fields,
-        "dimension": int(parts[0]["dimension"]) if parts else 0,
+        "dimension": gdim,
     }
 
 
@@ -2204,8 +2687,11 @@ class _StandardNonlinearProblem:
                 np.all(np.isfinite(function.x.array)) for function in run.functions.values()
             )
             converged = reason > 0 and math.isfinite(residual_norm) and solution_finite
-        except PETSc.Error as error:  # pragma: no cover - PETSc abort path
-            run.warnings.append(f"PETSc error during solve: {error}")
+        except (PETSc.Error, RuntimeError, ArithmeticError, ValueError, FloatingPointError) as error:
+            # A solver failure must become a *rejected step* (so the adaptive
+            # timestep loop can halve dt and retry), never an escaping exception.
+            run.warnings.append(f"solve failed ({type(error).__name__}): {error}")
+            reason = self._current_reason(reason)
             converged = False
             residual_norm = math.inf
         for function in run.functions.values():
@@ -2216,6 +2702,12 @@ class _StandardNonlinearProblem:
             residual_norm=residual_norm,
             iterations=iterations,
         )
+
+    def _current_reason(self, fallback: int) -> int:
+        try:
+            return int(self.problem.solver.getConvergedReason())
+        except Exception:  # pragma: no cover - defensive
+            return fallback
 
 
 # ---------------------------------------------------------------------------
@@ -2452,34 +2944,44 @@ class _MonolithicSnesSolver:
     ) -> None:
         run = self.run
         thetas = run._theta_values()
-        for index, coupling in enumerate(run.scalar_couplings):
-            # Evaluated on all ranks (the closures embed global reductions), but
-            # only rank 0 owns the scalar row.
-            dtheta, derivatives = run._scalar_derivatives(coupling, thetas)
-            if run.rank == 0:
-                row = int(self._owned_global_rows[self.layout.scalar_local_position(index)])
-                rows.append(np.asarray([row], dtype=np.int64))
-                cols.append(np.asarray([self.layout.scalar_mono(index)], dtype=np.int64))
-                values.append(np.asarray([dtheta], dtype=float))
-                for name, derivative in derivatives.items():
+        # Full (row, column) scalar block: every row is differentiated with
+        # respect to every scalar unknown (competitive adsorption couples them).
+        scalar_matrix, field_derivatives = run._scalar_jacobian_block(thetas)
+        if run.rank == 0:
+            for row_index, coupling in enumerate(run.scalar_couplings):
+                row = int(
+                    self._owned_global_rows[self.layout.scalar_local_position(row_index)]
+                )
+                for column_index in range(len(run.scalar_couplings)):
+                    rows.append(np.asarray([row], dtype=np.int64))
+                    cols.append(
+                        np.asarray(
+                            [self.layout.scalar_mono(column_index)], dtype=np.int64
+                        )
+                    )
+                    values.append(
+                        np.asarray([scalar_matrix[row_index, column_index]], dtype=float)
+                    )
+                for name, derivative in field_derivatives[row_index].items():
                     functional = coupling["functionals"].get(name)
                     if functional is None or derivative == 0.0:
                         continue
                     rows.append(np.full(functional.global_dofs.size, row, dtype=np.int64))
                     cols.append(self.layout.mono(name, functional.global_dofs))
                     values.append(derivative * functional.weights)
-            # dF_bulk / dtheta: central difference of the assembled block residual
+        # dF_bulk / dtheta_j: central difference of the assembled block residual.
+        # Local assembly only - every rank contributes its own rows.
+        for column_index, coupling in enumerate(run.scalar_couplings):
             for block_index in sorted(set(coupling["dependent_blocks"])):
-                # local assembly only: every rank contributes its own rows
                 layout_block = self.layout.blocks[block_index]
-                step = 1.0e-7 * max(1.0, abs(float(thetas[index])))
+                step = 1.0e-7 * max(1.0, abs(float(thetas[column_index])))
                 high = list(thetas)
-                high[index] += step
+                high[column_index] += step
                 run._sync_point_scalars(high)
                 self._assemble_block(block_index, accumulate=True)
                 residual_high = self._block_local_values(block_index)[: layout_block.n_owned]
                 low = list(thetas)
-                low[index] -= step
+                low[column_index] -= step
                 run._sync_point_scalars(low)
                 self._assemble_block(block_index, accumulate=True)
                 residual_low = self._block_local_values(block_index)[: layout_block.n_owned]
@@ -2490,7 +2992,9 @@ class _MonolithicSnesSolver:
                     continue
                 rows.append(self._owned_global_rows[active + layout_block.owned_off])
                 cols.append(
-                    np.full(active.size, self.layout.scalar_mono(index), dtype=np.int64)
+                    np.full(
+                        active.size, self.layout.scalar_mono(column_index), dtype=np.int64
+                    )
                 )
                 values.append(column[active])
 
@@ -2654,8 +3158,15 @@ class _MonolithicSnesSolver:
                 and solution_finite
                 and math.isfinite(float(self.x.norm()))
             )
-        except PETSc.Error as error:  # pragma: no cover - PETSc abort path
-            run.warnings.append(f"PETSc error during solve: {error}")
+        except (PETSc.Error, RuntimeError, ArithmeticError, ValueError, FloatingPointError) as error:
+            # Callback failures (including the re-raised ``_callback_error``) and
+            # PETSc errors are reported as a rejected step; the transient loop
+            # then halves dt and retries (or converts it to a hard failure).
+            run.warnings.append(f"solve failed ({type(error).__name__}): {error}")
+            try:
+                reason = int(self.snes.getConvergedReason())
+            except Exception:  # pragma: no cover - defensive
+                reason = -1
             converged = False
             residual_norm = math.inf
         for function in run.functions.values():
@@ -2878,7 +3389,9 @@ class FenicsxMixedDomainSensorAdapter:
         if weak_form_path is None:
             source, weak_form_hash = generate_weak_form_source(spec)
             weak_form_path = run_dir / "weak_form.py"
-            weak_form_path.write_text(source, encoding="utf-8")
+            if self.comm.rank == 0:
+                weak_form_path.write_text(source, encoding="utf-8")
+            self.comm.barrier()
         mode = "steady" if self._is_steady(spec) else "transient"
         t_end = float(spec.t_end) if spec.t_end is not None else None
         options = {**DEFAULT_SOLVER_OPTIONS, **self.solver_options}
@@ -2893,8 +3406,10 @@ class FenicsxMixedDomainSensorAdapter:
         if spec.thermal.enabled:
             field_names.append("T")
         field_names.extend(field_spec.name for field_spec in spec.surface_fields)
+        spec_hash = hash_canonical(spec)
+        run_id = _deterministic_run_id(spec_hash, mesh.mesh_hash, options)
         plan = RunPlan(
-            run_id=uuid.uuid4().hex[:12],
+            run_id=run_id,
             project_id=spec.name,
             adapter=self.name,
             execution_mode=self.execution_mode,
@@ -2914,7 +3429,7 @@ class FenicsxMixedDomainSensorAdapter:
             field_names=field_names,
             observables=[observable.name for observable in spec.observables],
             scalar_ode=bool(spec.surface_fields),
-            spec_hash=hash_canonical(spec),
+            spec_hash=spec_hash,
             weak_form_hash=weak_form_hash,
             mesh_hash=mesh.mesh_hash,
             metadata={
@@ -2923,9 +3438,11 @@ class FenicsxMixedDomainSensorAdapter:
                 "validation": [issue.model_dump() for issue in issues],
             },
         )
-        (run_dir / "plan.json").write_text(
-            plan.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
+        if self.comm.rank == 0:
+            (run_dir / "plan.json").write_text(
+                plan.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+        self.comm.barrier()
         return plan
 
     # -- execution -------------------------------------------------------
