@@ -325,6 +325,36 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
             item.name: mesh for item in (*spec.boundaries, *spec.interfaces)
         }
 
+    # A real (if synthetic) MeshTags pair so overrides that build Dirichlet
+    # boundary conditions can exercise the same code path as the solver.  Every
+    # declared tag is assigned to at least one entity when the mesh is large
+    # enough; the actual geometry binding happens after Gate B.
+    tdim = mesh.topology.dim
+    cell_count = mesh.topology.index_map(tdim).size_local
+    cell_values = sorted(set(cell_tag_ids.values())) or [1]
+    cell_tags = dmesh.meshtags(
+        mesh,
+        tdim,
+        np.arange(cell_count, dtype=np.int32),
+        np.asarray(
+            [cell_values[index % len(cell_values)] for index in range(cell_count)],
+            dtype=np.int32,
+        ),
+    )
+    mesh.topology.create_entities(tdim - 1)
+    mesh.topology.create_connectivity(tdim - 1, tdim)
+    facet_count = mesh.topology.index_map(tdim - 1).size_local
+    facet_values = sorted(set(facet_tag_ids.values())) or [1]
+    facet_tags = dmesh.meshtags(
+        mesh,
+        tdim - 1,
+        np.arange(facet_count, dtype=np.int32),
+        np.asarray(
+            [facet_values[index % len(facet_values)] for index in range(facet_count)],
+            dtype=np.int32,
+        ),
+    )
+
     spaces: dict[str, Any] = {}
     functions: dict[str, Any] = {}
     prev_functions: dict[str, Any] = {}
@@ -344,8 +374,8 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
         mesh=mesh,
         submeshes=submeshes,
         entity_maps=[],
-        cell_tags=None,
-        facet_tags=None,
+        cell_tags=cell_tags,
+        facet_tags=facet_tags,
         dx_parent=ufl.Measure("dx", domain=mesh),
         ds_parent=ufl.Measure("ds", domain=mesh),
         dS_interfaces=interface_measures,  # type: ignore[arg-type]
@@ -375,7 +405,7 @@ def _dry_run(source: str, target_path: Path, spec: ProjectSpec | None) -> tuple[
     try:
         compiled = compile(source, str(target_path), "exec")
         exec(compiled, namespace)  # noqa: S102 - source is AST-vetted above
-    except Exception as error:  # pragma: no cover - exercised through bad overrides
+    except (Exception, SystemExit) as error:  # pragma: no cover - exercised through bad overrides
         issues.append(
             _issue(
                 "error",
@@ -400,7 +430,7 @@ def _dry_run(source: str, target_path: Path, spec: ProjectSpec | None) -> tuple[
 
     try:
         bundle = builder(context)
-    except Exception as error:
+    except (Exception, SystemExit) as error:
         issues.append(
             _issue(
                 "error",

@@ -643,6 +643,14 @@ def test_generated_modules_pass_override_dry_run(tmp_path: Path) -> None:
         _two_domain_interface_spec().model_copy(
             update={"coordinate_system": "axisymmetric"}
         ),
+        _axisymmetric_michaelis_menten_spec().model_copy(
+            update={
+                "boundaries": [BoundarySpec(name="inlet", physical_tag=7)],
+                "bcs": [
+                    BCSpec(field="c_A", boundary="inlet", kind="dirichlet", expr="1.5")
+                ],
+            }
+        ),
         _1d_point_surface_spec(),
     ]
     for spec in specs:
