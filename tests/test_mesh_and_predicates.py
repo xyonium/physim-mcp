@@ -967,20 +967,30 @@ def test_plane_rejects_untyped_curved_entity_and_missing_center_of_mass(
         is False
     )
 
+    # The planar cap passes the extent/point checks, so it isolates the
+    # centre-of-mass guard rather than being rejected earlier by its bbox.
+    cap = predicate_model["bottom_cap"][0]
+    context._types[(2, cap)] = "Unknown"
+    assert (
+        _plane_matches_entity(
+            context, 2, cap, "z", (0.0, 0.0, 0.0), 0.0, 1e-9
+        )
+        is True
+    )
+
     # If the centre of mass cannot be queried, a non-Plane type is unproven.
     monkeypatch.setattr(
         predicates_module, "_center_of_mass", lambda *args, **kwargs: None
     )
-    context._types[(2, lateral)] = "Unknown"
+    context._types[(2, cap)] = "Unknown"
     assert (
         _plane_matches_entity(
-            context, 2, lateral, "x", (0.0, 0.0, 0.0), 1e-3, 1e-9
+            context, 2, cap, "z", (0.0, 0.0, 0.0), 0.0, 1e-9
         )
         is False
     )
 
     # An explicit OCC Plane remains accepted when the centre of mass is missing.
-    cap = predicate_model["bottom_cap"][0]
     context._types[(2, cap)] = "Plane"
     assert (
         _plane_matches_entity(
