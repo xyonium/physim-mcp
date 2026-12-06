@@ -12,6 +12,9 @@ requires-python = ">=3.11"
 # is intentionally not listed as PyPI dependencies here.
 dependencies = []
 
+[project.scripts]
+physim-mcp = "physim_mcp.server.app:main"
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 

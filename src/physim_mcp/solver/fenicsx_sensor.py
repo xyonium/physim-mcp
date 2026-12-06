@@ -1262,12 +1262,30 @@ class _MixedDomainRun:
 
     def _geometry_weight(self, measure: Any) -> Any:
         """Geometry weight matching the generated integrands of ``measure``."""
-        domain = measure.ufl_domain()
-        if self.context.coordinate_system == "axisymmetric":
-            return 2.0 * ufl.pi * ufl.SpatialCoordinate(domain)[0]
         if self.spec.dimension == 1:
+            # 1D integrands already carry the cross-section area; a summed
+            # multi-domain measure has no single ``ufl_domain()`` either.
             return float(self.context.area_scale)
-        return 1.0
+        if self.context.coordinate_system != "axisymmetric":
+            return 1.0
+        domain = self._measure_domain(measure)
+        if domain is None:  # pragma: no cover - defensive
+            return 1.0
+        return 2.0 * ufl.pi * ufl.SpatialCoordinate(domain)[0]
+
+    @staticmethod
+    def _measure_domain(measure: Any) -> Any | None:
+        """Return the UFL domain of a ``Measure`` or summed ``MeasureSum``."""
+        ufl_domain = getattr(measure, "ufl_domain", None)
+        if callable(ufl_domain):
+            return ufl_domain()
+        for part in getattr(measure, "_measures", ()) or ():
+            candidate = getattr(part, "ufl_domain", None)
+            if callable(candidate):
+                domain = candidate()
+                if domain is not None:
+                    return domain
+        return None
 
     def _conservation_values(self) -> dict[str, float]:
         values: dict[str, float] = {}

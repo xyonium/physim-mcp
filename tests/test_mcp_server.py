@@ -1,0 +1,648 @@
+"""Tests for the 20-tool FastMCP facade and the hash-gated state machine.
+
+The suite exercises the tools exactly as an MCP client would (``mcp.call_tool``)
+so it pins the wire contract: structured dict results with ``ok``, ``stage``,
+``hashes`` and actionable ``error``/``code``/``issues`` fields.
+
+The workflow tests are deliberately end-to-end where it is cheap (native 1D
+Gmsh geometry + conformal 1D mesh) and never spawn a detached solver worker or
+a viewer daemon: stale gates are expected to fail *before* any process starts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from physim_mcp.server.app import create_mcp_server
+
+EXPECTED_TOOLS = {
+    "project_create",
+    "project_get",
+    "project_list",
+    "spec_update",
+    "spec_validate",
+    "symbolic_analyze",
+    "weak_form_override",
+    "symbolic_confirm",
+    "geometry_build",
+    "geometry_import",
+    "geometry_inspect",
+    "mesh_generate",
+    "geometry_confirm",
+    "sim_run",
+    "sim_sweep",
+    "sim_status",
+    "sim_cancel",
+    "sim_results",
+    "viz_publish",
+    "viz_export_html",
+}
+
+#: A complete, unit-valid 1D layered sensor spec (two touching 250 um + 1 mm
+#: layers, bulk species + optional thermal field).
+SPEC_PATCH: dict[str, Any] = {
+    "name": "layered-1d",
+    "domain": "sensor_rd",
+    "dimension": 1,
+    "coordinate_system": "cartesian",
+    "characteristic_scales": {"L_x": 1.25e-3, "area": 1e-6, "time_end": 1.0, "units": "m"},
+    "parameters": [
+        {"name": "D_A", "value": 1e-9, "unit": "m^2/s", "role": "material"},
+        {"name": "c_bulk", "value": 1.0, "unit": "mol/m^3", "role": "operating"},
+        {"name": "k_rxn", "value": 1e-3, "unit": "1/s", "role": "kinetic"},
+        {"name": "T_amb", "value": 298.15, "unit": "K", "role": "operating"},
+    ],
+    "subdomains": [{"name": "Substrate"}, {"name": "SensingFilm"}],
+    "boundaries": [
+        {"name": "Left", "predicate": {"type": "plane", "axis": "x", "position": "min", "tol": 1e-12}},
+        {"name": "Right", "predicate": {"type": "plane", "axis": "x", "position": "max", "tol": 1e-12}},
+    ],
+    "bulk_fields": [
+        {
+            "name": "c_A",
+            "domains": ["Substrate", "SensingFilm"],
+            "unit": "mol/m^3",
+            "diffusivity": "D_A",
+            "initial_value": "0",
+        }
+    ],
+    "thermal": {
+        "enabled": True,
+        "domains": ["Substrate", "SensingFilm"],
+        "rho": 1000.0,
+        "cp": 1000.0,
+        "k": 0.6,
+        "q_ext": 0.0,
+        "initial_value": 298.15,
+    },
+    "rate_laws": [
+        {
+            "kind": "bulk_source",
+            "target_field": "c_A",
+            "domain_or_interface": "SensingFilm",
+            "expr": "-k_rxn * c_A",
+            "name": "consumption",
+        }
+    ],
+    "bcs": [
+        {"field": "c_A", "boundary": "Left", "kind": "dirichlet", "expr": "c_bulk"},
+        {"field": "c_A", "boundary": "Right", "kind": "dirichlet", "expr": "0.0"},
+        {"field": "T", "boundary": "Left", "kind": "dirichlet", "expr": "T_amb"},
+        {"field": "T", "boundary": "Right", "kind": "dirichlet", "expr": "T_amb"},
+    ],
+    "observables": [
+        {
+            "name": "mean_c",
+            "kind": "volume_average",
+            "field": "c_A",
+            "region": "SensingFilm",
+            "unit": "mol/m^3",
+        }
+    ],
+    "operating_point": {"temperature": 298.15, "values": {"c_A": 1.0, "T": 298.15}},
+    "t_end": 1.0,
+    "dt": 0.1,
+}
+
+#: Native two-layer 1D geometry in SI metres (Gmsh, no SolidCraft required).
+NATIVE_1D: dict[str, Any] = {
+    "dimension": 1,
+    "coordinate_system": "cartesian",
+    "cross_section_area_m2": 1e-6,
+    "regions": [
+        {"name": "Substrate", "x0": 0.0, "x1": 1e-3},
+        {"name": "SensingFilm", "x0": 1e-3, "x1": 1.25e-3},
+    ],
+}
+
+#: A minimal valid custom UFL override (dry-run compiled against the real spec).
+GOOD_OVERRIDE = '''
+import ufl
+from physim_mcp.solver.protocol import FormBundle, ResidualBlock
+
+
+def build_forms(ctx):
+    u = ctx.functions["c_A"]
+    v = ctx.test_functions["c_A"]
+    D = ctx.params["D_A"]
+    F = ufl.inner(D * ufl.grad(u), ufl.grad(v)) * ctx.dx_parent
+    return FormBundle(
+        unknowns=[u],
+        residual_blocks=[ResidualBlock(unknown_name="c_A", terms=[F])],
+        bcs=[],
+        entity_maps=list(ctx.entity_maps),
+        scalar_ode_blocks=[],
+        observables={},
+        conservation_terms=None,
+        custom_unverified=True,
+    )
+'''
+
+_STEP_SCRIPT = textwrap.dedent(
+    """
+    import gmsh
+
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.model.add("physim_mcp_step_fixture")
+    substrate = gmsh.model.occ.addBox(0.0, 0.0, 0.0, 1.0, 1.0, 0.2)
+    film = gmsh.model.occ.addBox(0.0, 0.0, 0.2, 1.0, 1.0, 0.1)
+    gmsh.model.occ.synchronize()
+    gmsh.model.setEntityName(3, substrate, "Substrate")
+    gmsh.model.setEntityName(3, film, "SensingFilm")
+    gmsh.write({target!r})
+    gmsh.finalize()
+    """
+)
+
+
+def _step_file(root: Path) -> Path:
+    """Write a tiny real two-solid STEP file in millimetres."""
+    target = root / "two_boxes.step"
+    result = subprocess.run(
+        [sys.executable, "-c", _STEP_SCRIPT.format(target=str(target))],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.stat().st_size > 0
+    return target
+
+
+async def _call(mcp, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Invoke an MCP tool and return its structured payload."""
+    result = await mcp.call_tool(name, arguments or {})
+    assert not result.is_error, result.content
+    payload = result.structured_content
+    assert isinstance(payload, dict), payload
+    return payload
+
+
+async def _new_validated_project(mcp, name: str = "layered-1d") -> str:
+    created = await _call(
+        mcp,
+        "project_create",
+        {"name": name, "dimension": 1, "coordinate_system": "cartesian"},
+    )
+    assert created["ok"], created
+    project_id = created["project_id"]
+    updated = await _call(
+        mcp, "spec_update", {"project_id": project_id, "patch": dict(SPEC_PATCH)}
+    )
+    assert updated["ok"], updated
+    validated = await _call(mcp, "spec_validate", {"project_id": project_id})
+    assert validated["ok"], validated
+    assert validated["stage"] == "spec_ready"
+    return project_id
+
+
+async def _approve_gate_a(mcp, project_id: str, *, reductions: list[str] | None = None) -> dict[str, Any]:
+    analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+    assert analyzed["ok"], analyzed
+    arguments: dict[str, Any] = {
+        "project_id": project_id,
+        "note": "Equations, units and reductions reviewed and approved by the user.",
+    }
+    if reductions is not None:
+        arguments["accepted_reductions"] = reductions
+    confirmed = await _call(mcp, "symbolic_confirm", arguments)
+    assert confirmed["ok"], confirmed
+    assert confirmed["stage"] == "equation_confirmed"
+    return confirmed
+
+
+async def _approve_gate_b(mcp, project_id: str, *, mesh_size: float = 2.5e-4) -> dict[str, Any]:
+    built = await _call(
+        mcp,
+        "geometry_build",
+        {"project_id": project_id, "mode": "gmsh_native", "payload": dict(NATIVE_1D)},
+    )
+    assert built["ok"], built
+    meshed = await _call(mcp, "mesh_generate", {"project_id": project_id, "mesh_size": mesh_size})
+    assert meshed["ok"], meshed
+    confirmed = await _call(
+        mcp,
+        "geometry_confirm",
+        {
+            "project_id": project_id,
+            "note": "CAD, subdomains and the colour-coded BC/interface map approved by the user.",
+        },
+    )
+    assert confirmed["ok"], confirmed
+    assert confirmed["stage"] == "ready_to_solve"
+    return confirmed
+
+
+def _project_json(workspace_root: Path, project_id: str) -> dict[str, Any]:
+    return json.loads((workspace_root / project_id / "project.json").read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Tool surface
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_exact_20_tools_registered(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    tools = await mcp.list_tools()
+    assert len(tools) == 20
+    assert {tool.name for tool in tools} == EXPECTED_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_project_spec_symbolic_tools_and_clean_errors(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+
+    fetched = await _call(mcp, "project_get", {"project_id": project_id})
+    assert fetched["ok"] and fetched["stage"] == "spec_ready"
+    assert fetched["hashes"]["spec_hash"]
+    assert fetched["gates"]["a"]["approved"] is False
+
+    listed = await _call(mcp, "project_list")
+    assert listed["ok"]
+    assert [item["project_id"] for item in listed["projects"]] == [project_id]
+
+    # An invalid patch must come back as structured issues, never a traceback.
+    invalid = await _call(
+        mcp,
+        "spec_update",
+        {"project_id": project_id, "patch": {"dimension": 9}},
+    )
+    assert invalid["ok"] is False
+    assert invalid["issues"]
+
+    missing = await _call(mcp, "project_get", {"project_id": "does-not-exist"})
+    assert missing["ok"] is False
+    assert missing["code"] == "project_not_found"
+
+    analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+    assert analyzed["ok"], analyzed
+    assert analyzed["stage"] == "equation_review"
+    symbolic_dir = tmp_path / project_id / "symbolic"
+    assert (symbolic_dir / "equations.json").is_file()
+    assert (symbolic_dir / "weak_form.py").is_file()
+    assert (symbolic_dir / "report.md").is_file()
+    equations = json.loads((symbolic_dir / "equations.json").read_text(encoding="utf-8"))
+    assert "bulk_c_A" in equations["equations"]
+    assert equations["weak_form_hash"] == analyzed["hashes"]["weak_form_hash"]
+
+    # Gate A requires an explicit user confirmation note.
+    no_note = await _call(mcp, "symbolic_confirm", {"project_id": project_id, "note": "   "})
+    assert no_note["ok"] is False
+    assert no_note["code"] == "gate_a_note_required"
+
+
+# ---------------------------------------------------------------------------
+# Gate A / Gate B hash enforcement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stale_gate_hashes_rejected_after_mutation(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        confirmed = await _approve_gate_a(mcp, project_id)
+        gate_a = confirmed["gates"]["a"]
+        assert gate_a["approved"] is True
+        assert gate_a["note"].startswith("Equations")
+        record = _project_json(tmp_path, project_id)
+        assert record["gate_a_approved"] is True
+        assert record["gate_a_approval"]["spec_hash"] == record["spec_hash"]
+        assert record["gate_a_approval"]["weak_form_hash"] == record["weak_form_hash"]
+
+        await _approve_gate_b(mcp, project_id)
+
+        # --- spec mutation invalidates Gate A (and therefore Gate B) ---------
+        mutated = await _call(
+            mcp, "spec_update", {"project_id": project_id, "patch": {"default_zero_flux": True}}
+        )
+        assert mutated["ok"] and mutated["stage"] == "draft"
+        assert mutated["gates"]["a"]["approved"] is False
+        assert mutated["gates"]["b"]["approved"] is False
+
+        stale_a = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert stale_a["ok"] is False
+        assert stale_a["code"] == "gate_a_required"
+
+        # --- re-confirm Gate A, rebuild geometry: Gate B is stale -------------
+        await _approve_gate_a(mcp, project_id)
+        rebuilt = await _call(
+            mcp,
+            "geometry_build",
+            {"project_id": project_id, "mode": "gmsh_native", "payload": dict(NATIVE_1D)},
+        )
+        assert rebuilt["ok"] and rebuilt["stage"] == "geometry_ready"
+        assert rebuilt["gates"]["b"]["approved"] is False
+
+        stale_b = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert stale_b["ok"] is False
+        assert stale_b["code"] == "gate_b_required"
+
+        meshed = await _call(mcp, "mesh_generate", {"project_id": project_id, "mesh_size": 2.5e-4})
+        assert meshed["ok"] and meshed["stage"] == "mesh_bc_review"
+        unapproved_b = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert unapproved_b["ok"] is False
+        assert unapproved_b["code"] == "gate_b_required"
+
+        no_note_b = await _call(
+            mcp, "geometry_confirm", {"project_id": project_id, "note": "  "}
+        )
+        assert no_note_b["ok"] is False
+        assert no_note_b["code"] == "gate_b_note_required"
+
+        await _call(
+            mcp,
+            "geometry_confirm",
+            {"project_id": project_id, "note": "Mesh and BC binding reviewed and approved."},
+        )
+
+        # --- a custom override resets Gate A until it is re-confirmed ---------
+        override = await _call(
+            mcp, "weak_form_override", {"project_id": project_id, "source": GOOD_OVERRIDE}
+        )
+        assert override["ok"], override
+        assert override["stage"] == "equation_review"
+        assert override["gates"]["a"]["approved"] is False
+        record = _project_json(tmp_path, project_id)
+        assert record["weak_form_override"] is True
+        assert record["symbolic"]["is_custom_override"] is True
+
+        blocked_build = await _call(
+            mcp,
+            "geometry_build",
+            {"project_id": project_id, "mode": "gmsh_native", "payload": dict(NATIVE_1D)},
+        )
+        assert blocked_build["ok"] is False
+        assert blocked_build["code"] == "gate_a_required"
+
+        blocked_run = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert blocked_run["ok"] is False
+        assert blocked_run["code"] == "gate_a_required"
+
+        # Re-confirming the custom override locks Gate A again (custom_unverified).
+        reconfirmed = await _call(
+            mcp,
+            "symbolic_confirm",
+            {"project_id": project_id, "note": "User explicitly approved the custom UFL."},
+        )
+        assert reconfirmed["ok"], reconfirmed
+        assert reconfirmed["stage"] == "equation_confirmed"
+        assert reconfirmed["gates"]["a"]["custom_unverified"] is True
+        # Gate B was cleared by the override and must be re-approved.
+        still_stale_b = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert still_stale_b["ok"] is False
+        assert still_stale_b["code"] == "gate_b_required"
+    finally:
+        # The facade must never have started a detached worker for these paths.
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Accepted physics reductions + frozen STEP sweep rejection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_accepted_physics_reductions_and_step_sweep_rejection(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        analyzed = await _call(mcp, "symbolic_analyze", {"project_id": project_id})
+        assert analyzed["ok"], analyzed
+        weak_form_path = tmp_path / project_id / "symbolic" / "weak_form.py"
+        original_source = weak_form_path.read_text(encoding="utf-8")
+        original_hash = analyzed["hashes"]["weak_form_hash"]
+        assert 'ctx.functions["T"]' in original_source
+        assert "/ ctx.dt" in original_source
+
+        confirmed = await _call(
+            mcp,
+            "symbolic_confirm",
+            {
+                "project_id": project_id,
+                "note": "User accepted the isothermal and steady-state reductions.",
+                "accepted_reductions": ["isothermal", "steady_state"],
+            },
+        )
+        assert confirmed["ok"], confirmed
+        assert confirmed["stage"] == "equation_confirmed"
+        assert confirmed["gates"]["a"]["accepted_reductions"] == ["isothermal", "steady_state"]
+        reduced_hash = confirmed["hashes"]["weak_form_hash"]
+        assert reduced_hash and reduced_hash != original_hash
+
+        reduced_source = weak_form_path.read_text(encoding="utf-8")
+        assert reduced_source != original_source
+        assert 'ctx.functions["T"]' not in reduced_source
+        assert "/ ctx.dt" not in reduced_source
+
+        record = _project_json(tmp_path, project_id)
+        assert record["spec"]["accepted_reductions"] == ["isothermal", "steady_state"]
+        assert record["spec"]["is_steady"] is True
+        assert record["weak_form_hash"] == reduced_hash
+        assert record["gate_a_approval"]["spec_hash"] == record["spec_hash"]
+        assert record["gate_a_approval"]["weak_form_hash"] == reduced_hash
+        assert record["symbolic"]["spec_hash"] == record["spec_hash"]
+        assert record["symbolic"]["weak_form_hash"] == reduced_hash
+
+        # --- a STEP import is a frozen B-rep: geometric sweeps must be refused
+        await _approve_gate_b(mcp, project_id)
+
+        # Material-sweep envelopes are validated before any worker is spawned.
+        oversized = await _call(
+            mcp,
+            "sim_sweep",
+            {
+                "project_id": project_id,
+                "sweep_envelope": {
+                    "mode": "grid_1d",
+                    "parameters": {"D_A": [1e-9 + index * 1e-12 for index in range(20)]},
+                    "max_points": 4,
+                },
+            },
+        )
+        assert oversized["ok"] is False
+        assert oversized["code"] == "invalid_sweep_envelope"
+        missing_samples = await _call(
+            mcp,
+            "sim_sweep",
+            {
+                "project_id": project_id,
+                "sweep_envelope": {
+                    "mode": "lhs",
+                    "bounds": {"D_A": [1e-10, 1e-9]},
+                    "max_points": 8,
+                },
+            },
+        )
+        assert missing_samples["ok"] is False
+        assert missing_samples["code"] == "invalid_sweep_envelope"
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+
+        step_path = _step_file(tmp_path)
+        imported = await _call(
+            mcp, "geometry_import", {"project_id": project_id, "source_path": str(step_path)}
+        )
+        assert imported["ok"], imported
+        assert imported["stage"] == "geometry_ready"
+        assert imported["geometry"]["source_kind"] == "step"
+        assert imported["geometry"]["sweep_eligibility"]["geometry_parametric"] is False
+
+        approved_b = await _call(
+            mcp,
+            "geometry_confirm",
+            {
+                "project_id": project_id,
+                "note": "Imported STEP reviewed and approved for solving.",
+                "sweep_envelope": {
+                    "mode": "grid_1d",
+                    "parameters": {"D_A": [1e-9, 2e-9]},
+                    "max_points": 4,
+                },
+            },
+        )
+        assert approved_b["ok"], approved_b
+        assert approved_b["gates"]["b"]["sweep_envelope_hash"]
+        # Attaching an envelope at Gate B must not invalidate Gate A.
+        assert approved_b["gates"]["a"]["approved"] is True
+
+        rejected = await _call(
+            mcp,
+            "sim_sweep",
+            {
+                "project_id": project_id,
+                "sweep_envelope": {
+                    "mode": "grid_1d",
+                    "parameters": {"film_h": [1.0, 2.0]},
+                    "geometry_parametric": True,
+                    "max_points": 8,
+                },
+            },
+        )
+        assert rejected["ok"] is False
+        assert rejected["code"] == "geometry_sweep_ineligible"
+        message = rejected["error"].lower()
+        assert "step" in message and "frozen" in message
+        assert "material/operating" in message
+        # Refused before anything detached was spawned.
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+        assert not (tmp_path / project_id / "runs").exists()
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Detached simulation round-trip
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sim_run_status_and_results_round_trip(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    job_id: str | None = None
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+
+        launched = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert launched["ok"], launched
+        job_id = launched["job"]["job_id"]
+        assert launched["job"]["status"] in {"RUNNING", "COMPLETED"}
+        assert launched["job"]["pid"]
+
+        deadline = time.monotonic() + 180.0
+        polled: dict[str, Any] = {}
+        status = ""
+        while time.monotonic() < deadline:
+            polled = await _call(mcp, "sim_status", {"job_id": job_id})
+            status = str(polled["job"]["status"])
+            if status in {"COMPLETED", "FAILED", "PARTIAL", "CANCELLED"}:
+                break
+            await asyncio.sleep(0.25)
+        assert status == "COMPLETED", json.dumps(polled.get("job"), indent=2)
+        assert polled["stage"] == "solved"
+        job_id = None  # terminal: nothing left to cancel
+
+        results = await _call(mcp, "sim_results", {"project_id": project_id})
+        assert results["ok"], results
+        assert results["status"] == "COMPLETED"
+        assert results["kpis"]
+        manifest = Path(results["artifacts"]["manifest"])
+        assert manifest.is_file()
+        assert results["hashes"]["spec_hash"]
+        assert results["hashes"]["mesh_hash"]
+
+        published = await _call(mcp, "viz_publish", {"project_id": project_id})
+        assert published["ok"], published
+        assert published["stage"] == "visualized"
+        assert str(published["url"]).startswith("http://127.0.0.1:")
+        bundle_path = tmp_path / project_id / "viz" / "viz_bundle.json"
+        assert bundle_path.is_file()
+        assert published["bundle"]["fields"]
+
+        exported = await _call(mcp, "viz_export_html", {"project_id": project_id})
+        assert exported["ok"], exported
+        html_path = Path(exported["export"]["html_path"])
+        assert html_path.is_file() and html_path.stat().st_size > 1000
+    finally:
+        if job_id is not None:
+            from physim_mcp.runtime.worker import cancel_job
+
+            try:
+                cancel_job(tmp_path, job_id)
+            except Exception:
+                pass
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Simulation / visualization tools fail cleanly without an approved run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sim_and_viz_tools_report_actionable_errors(tmp_path):
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+
+    for tool in ("sim_status", "sim_cancel"):
+        missing = await _call(mcp, tool, {"job_id": "deadbeef0000"})
+        assert missing["ok"] is False
+        assert missing["code"] == "job_not_found"
+
+    results = await _call(mcp, "sim_results", {"project_id": project_id})
+    assert results["ok"] is False
+    assert results["code"] == "run_not_found"
+
+    published = await _call(mcp, "viz_publish", {"project_id": project_id})
+    assert published["ok"] is False
+    assert published["code"] == "run_not_found"
+
+    exported = await _call(mcp, "viz_export_html", {"project_id": project_id})
+    assert exported["ok"] is False
+    assert exported["code"] == "run_not_found"
+
+    inspected = await _call(mcp, "geometry_inspect", {"project_id": project_id})
+    assert inspected["ok"] is False
+    assert inspected["code"] == "geometry_not_found"
