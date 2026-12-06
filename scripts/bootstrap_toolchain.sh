@@ -6,9 +6,11 @@
 #   2. conda-forge env `physim` (DOLFINx >= 0.10, Gmsh, PyVista, FastMCP support, ...)
 #   3. solidcraft-cli 0.55.0 (checksum-verified GitHub release binary)
 #   4. headless rendering activation hooks (OSMesa / off-screen VTK)
+#   5. a .pth-based runtime shim (writable cache dirs + optional POSIX-shm shim,
+#      built with the env's `c-compiler` only when /dev/shm is not writable)
 #
-# The script is idempotent: existing binaries and environments that still pass
-# their checks are reused instead of being re-downloaded.
+# The script is idempotent: existing binaries, declared package versions, and
+# shims that already satisfy the requirements are reused instead of re-downloaded.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,6 +60,8 @@ CONDA_PACKAGES=(
   httpx
   packaging
   setuptools
+  # C compiler used to build the optional shared-memory shim (see ensure_shm_shim).
+  c-compiler
   mesalib
   libegl
 )
@@ -121,36 +125,90 @@ ensure_micromamba() {
   log "installed $("${MAMBA_BIN}" --version)"
 }
 
-env_has_all_packages() {
-  # env_has_all_packages <package-name>...
+env_requirement_status() {
+  # Prints "missing ..." / "unsatisfied ..." reasons for the declared packages and
+  # exits 0 when everything is present at a satisfying version, 1 when packages
+  # are missing, and 2 when a declared version constraint is not met.
   "${MAMBA_BIN}" list -p "${ENV_DIR}" --json 2>/dev/null | "${ENV_PYTHON}" -c '
 import json
+import re
 import sys
 
-present = {package["name"] for package in json.load(sys.stdin).get("packages", [])}
-missing = [name for name in sys.argv[1:] if name not in present]
-if missing:
-    print("missing: " + ", ".join(missing))
-    sys.exit(1)
-' "$@"
+
+def parse(spec):
+    match = re.match(r"^([A-Za-z0-9_.+-]+)\s*(?:(>=|<=|==|!=|>|<|=)\s*(\S+))?$", spec)
+    if match is None:
+        return spec, None, None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def version_tuple(value):
+    parts = re.findall(r"\d+", value)[:3]
+    parts += ["0"] * (3 - len(parts))
+    return tuple(int(part) for part in parts)
+
+
+try:
+    payload = json.load(sys.stdin)
+except json.JSONDecodeError:
+    print("could not read the conda package list")
+    sys.exit(2)
+
+packages = {pkg["name"]: pkg.get("version", "") for pkg in payload.get("packages", [])}
+missing, unsatisfied = [], []
+for spec in sys.argv[1:]:
+    name, operator, wanted = parse(spec)
+    installed = packages.get(name)
+    if installed is None:
+        missing.append(name)
+        continue
+    if operator is None:
+        continue
+    if operator == "=":
+        if not re.match(re.escape(wanted) + r"($|[._+-])", installed):
+            unsatisfied.append(f"{name}=={installed} (required {wanted})")
+    else:
+        have, want = version_tuple(installed), version_tuple(wanted)
+        ok = {
+            ">=": have >= want,
+            ">": have > want,
+            "<=": have <= want,
+            "<": have < want,
+            "==": have == want,
+            "!=": have != want,
+        }[operator]
+        if not ok:
+            unsatisfied.append(f"{name}=={installed} (required {operator}{wanted})")
+
+for item in missing:
+    print(f"missing {item}")
+for item in unsatisfied:
+    print(f"unsatisfied {item}")
+sys.exit(0 if not (missing or unsatisfied) else (1 if not unsatisfied else 2))
+' "${CONDA_PACKAGES[@]}"
 }
 
 ensure_conda_env() {
-  local required=() spec
-  for spec in "${CONDA_PACKAGES[@]}"; do
-    required+=("${spec%%[<>=]*}")
-  done
-  if [[ -x "${ENV_PYTHON}" ]] && env_has_all_packages "${required[@]}"; then
-    log "conda env at ${ENV_DIR} already provides all required packages"
-    return
-  fi
-  if [[ -x "${ENV_PYTHON}" ]]; then
-    log "installing missing packages into ${ENV_DIR}"
-    "${MAMBA_BIN}" install -y --freeze-installed -p "${ENV_DIR}" -c conda-forge "${CONDA_PACKAGES[@]}"
-  else
+  if [[ ! -x "${ENV_PYTHON}" ]]; then
     log "creating conda env at ${ENV_DIR}"
     "${MAMBA_BIN}" create -y -p "${ENV_DIR}" -c conda-forge "${CONDA_PACKAGES[@]}"
+    return
   fi
+  local status=0 details
+  details="$(env_requirement_status)" || status=$?
+  if ((status == 0)); then
+    log "conda env at ${ENV_DIR} satisfies all declared package versions"
+    return
+  fi
+  if ((status == 1)); then
+    log "installing missing packages into ${ENV_DIR}:"
+    printf '%s\n' "${details}"
+    "${MAMBA_BIN}" install -y --freeze-installed -p "${ENV_DIR}" -c conda-forge "${CONDA_PACKAGES[@]}"
+    return
+  fi
+  log "updating ${ENV_DIR} to satisfy declared package versions:"
+  printf '%s\n' "${details}"
+  "${MAMBA_BIN}" install -y -p "${ENV_DIR}" -c conda-forge "${CONDA_PACKAGES[@]}"
 }
 
 ensure_pip_packages() {
@@ -184,11 +242,23 @@ sys.exit(0 if root in source.parents else 1)
   "${ENV_PYTHON}" -m pip install --no-cache-dir --no-build-isolation --no-deps -e "${REPO_ROOT}"
 }
 
+shm_is_writable() {
+  local probe
+  probe="$(mktemp /dev/shm/.physim_probe.XXXXXX 2>/dev/null)" || return 1
+  rm -f "${probe}"
+  return 0
+}
+
 ensure_shm_shim() {
   # Some sandboxes (and containers with a read-only /dev/shm) deny POSIX shared
   # memory, which aborts MPI startup and Mesa's off-screen rendering. The shim
   # redirects shm_open/shm_unlink to /tmp when /dev/shm is not writable and is a
-  # no-op passthrough elsewhere.
+  # no-op passthrough elsewhere. It is only built when needed; set
+  # PHYSIM_FORCE_SHM_SHIM=1 to build/test it on a host with a writable /dev/shm.
+  if [[ "${PHYSIM_FORCE_SHM_SHIM:-0}" != "1" ]] && shm_is_writable; then
+    log "/dev/shm is writable; shared-memory shim not required"
+    return
+  fi
   local cc="${ENV_DIR}/bin/x86_64-conda-linux-gnu-gcc"
   local tmp_src
   mkdir -p "${TOOLCHAIN_DIR}/lib" "${ENV_DIR}/lib"
@@ -297,136 +367,27 @@ EOF
   log "built shared-memory shim: ${SHM_LIB}"
 }
 
-ensure_sitecustomize() {
-  # sitecustomize is imported by every Python process started from this env. It
-  # preloads the shim for child processes and re-execs once with LD_PRELOAD when
-  # /dev/shm is not writable (ctypes.RTLD_GLOBAL alone cannot interpose libc,
-  # which is always earlier in the global symbol scope), and it redirects Mesa /
-  # Matplotlib caches to writable directories.
-  local site_packages tmp_file
+ensure_runtime_shim() {
+  # Installs _physim_runtime_shim.py + physim_runtime_shim.pth into site-packages.
+  # The .pth hook is executed at interpreter startup, so an existing
+  # sitecustomize.py is never overwritten; a legacy PhySim-generated
+  # sitecustomize.py is removed by the installer.
+  local site_packages
   site_packages="$("${ENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-  tmp_file="$(mktemp "${TOOLCHAIN_DIR}/sitecustomize.XXXXXX.py")"
-  cat >"${tmp_file}" <<'EOF'
-"""PhySim-MCP runtime compatibility shims (installed by scripts/bootstrap_toolchain.sh).
-
-* Works around POSIX shared memory being unavailable (for example in a
-  workspace-restricted sandbox where /dev/shm is not writable): a small
-  LD_PRELOAD library redirects shm_open/shm_unlink to /tmp.
-* Points Mesa, Matplotlib, and Python caches at writable fallback directories
-  under /tmp/physim_runtime_<uid>.
-"""
-
-from __future__ import annotations
-
-import os
-import re
-import sys
-import tempfile
-from pathlib import Path
-
-_LIB = Path(sys.prefix) / "lib" / "libphysim_shm.so"
-_REEXEC_FLAG = "PHYSIM_SHM_REEXEC"
-
-
-def _shared_memory_writable() -> bool:
-    try:
-        fd, path = tempfile.mkstemp(prefix=".physim_probe-", dir="/dev/shm")
-    except OSError:
-        return False
-    os.close(fd)
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    return True
-
-
-def _preload_active() -> bool:
-    entries = re.split(r"[\s:]+", os.environ.get("LD_PRELOAD", ""))
-    return str(_LIB) in entries
-
-
-def _activate_shm_shim() -> None:
-    if not _LIB.is_file() or _shared_memory_writable() or _preload_active():
-        return
-    os.environ["LD_PRELOAD"] = f"{_LIB} {os.environ.get('LD_PRELOAD', '')}".strip()
-    if os.environ.get(_REEXEC_FLAG) == "1":
-        return
-    try:
-        raw = Path("/proc/self/cmdline").read_bytes()
-    except OSError:
-        return
-    argv = [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
-    if not argv:
-        return
-    env = dict(os.environ)
-    env[_REEXEC_FLAG] = "1"
-    try:
-        os.execve(sys.executable, argv, env)
-    except OSError:
-        pass
-
-
-def _writable_dir(path: Path) -> bool:
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path, prefix=".physim_probe-"):
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def _configure_runtime_dirs() -> None:
-    try:
-        uid = os.getuid()
-    except AttributeError:
-        uid = 0
-    root = Path(tempfile.gettempdir()) / f"physim_runtime_{uid}"
-    root.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(root, 0o700)
-    except OSError:
-        pass
-
-    def ensure(variable: str, default: Path | None, subdir: str) -> None:
-        current = os.environ.get(variable)
-        if current and _writable_dir(Path(current)):
-            return
-        if not current and default is not None and _writable_dir(default):
-            os.environ[variable] = str(default)
-            return
-        fallback = root / subdir
-        fallback.mkdir(parents=True, exist_ok=True)
-        os.environ[variable] = str(fallback)
-
-    home = Path(os.path.expanduser("~"))
-    ensure("XDG_RUNTIME_DIR", Path("/run/user") / str(uid), "runtime")
-    ensure("XDG_CACHE_HOME", home / ".cache", "cache")
-    cache_home = Path(os.environ["XDG_CACHE_HOME"])
-    ensure("MESA_SHADER_CACHE_DIR", cache_home / "mesa_shader_cache", "mesa")
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
-    ensure("MPLCONFIGDIR", config_home / "matplotlib", "matplotlib")
-
-
-_configure_runtime_dirs()
-os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
-os.environ.setdefault("MPLBACKEND", "Agg")
-_activate_shm_shim()
-EOF
-  if cmp -s "${tmp_file}" "${site_packages}/sitecustomize.py" 2>/dev/null; then
-    rm -f "${tmp_file}"
-    log "runtime shim already installed: ${site_packages}/sitecustomize.py"
-    return
-  fi
-  mv "${tmp_file}" "${site_packages}/sitecustomize.py"
-  log "installed runtime shim: ${site_packages}/sitecustomize.py"
+  "${ENV_PYTHON}" "${SCRIPT_DIR}/install_runtime_shim.py" --site-packages "${site_packages}"
 }
 
 ensure_solidcraft_cli() {
-  if [[ -x "${SOLIDCRAFT_BIN}" ]] && "${SOLIDCRAFT_BIN}" --version >/dev/null 2>&1; then
-    log "solidcraft-cli already installed: $("${SOLIDCRAFT_BIN}" --version | head -n 1)"
+  local installed_version=""
+  if [[ -x "${SOLIDCRAFT_BIN}" ]]; then
+    installed_version="$("${SOLIDCRAFT_BIN}" --version 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ "${installed_version}" == *"${SOLIDCRAFT_VERSION}"* ]]; then
+    log "solidcraft-cli ${SOLIDCRAFT_VERSION} already installed"
     return
+  fi
+  if [[ -n "${installed_version}" ]]; then
+    log "replacing solidcraft-cli '${installed_version}' with ${SOLIDCRAFT_VERSION}"
   fi
   local archive extract_dir actual found
   archive="$(mktemp "${TOOLCHAIN_DIR}/solidcraft-cli.XXXXXX.tar.gz")"
@@ -449,8 +410,11 @@ ensure_solidcraft_cli() {
   fi
   install -m 0755 "${found}" "${SOLIDCRAFT_BIN}"
   rm -rf "${extract_dir}" "${archive}"
-  "${SOLIDCRAFT_BIN}" --version >/dev/null 2>&1 || die "solidcraft-cli is not runnable"
-  log "installed solidcraft-cli $("${SOLIDCRAFT_BIN}" --version | head -n 1)"
+  installed_version="$("${SOLIDCRAFT_BIN}" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "${installed_version}" != *"${SOLIDCRAFT_VERSION}"* ]]; then
+    die "installed solidcraft-cli does not report ${SOLIDCRAFT_VERSION}: '${installed_version}'"
+  fi
+  log "installed ${installed_version}"
 }
 
 ensure_headless_activation() {
@@ -517,7 +481,12 @@ PY
     die "PyVista off-screen render failed. Ensure /dev/dri is accessible, or provide OSMesa (e.g. apt install libosmesa6) and VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow."
   fi
 
-  "${SOLIDCRAFT_BIN}" --version | head -n 1
+  local solidcraft_version
+  solidcraft_version="$("${SOLIDCRAFT_BIN}" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "${solidcraft_version}" != *"${SOLIDCRAFT_VERSION}"* ]]; then
+    die "solidcraft-cli version mismatch: '${solidcraft_version}' (required ${SOLIDCRAFT_VERSION})"
+  fi
+  log "solidcraft-cli ${SOLIDCRAFT_VERSION} OK"
   log "toolchain OK"
 }
 
@@ -530,7 +499,7 @@ main() {
   ensure_pip_packages
   ensure_editable_install
   ensure_shm_shim
-  ensure_sitecustomize
+  ensure_runtime_shim
   ensure_solidcraft_cli
   ensure_headless_activation
   verify_toolchain
