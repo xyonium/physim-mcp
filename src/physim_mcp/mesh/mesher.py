@@ -503,12 +503,17 @@ def _build_step(model: Any, source: _GeometrySource) -> dict[str, list[int]]:
     rank = source.dimension
     scale = _unit_scale(source.cad_unit)
     # OCCScaling must be set *before* importShapes: STEP files written by
-    # SolidCraft are millimetres, while domain.msh must be SI metres.
-    gmsh.option.setNumber("Geometry.OCCScaling", scale)
+    # SolidCraft are millimetres, while domain.msh must be SI metres.  Preserve
+    # and restore the caller's value so this one import cannot change any later
+    # OCC operation in the same process.
+    previous_scaling = gmsh.option.getNumber("Geometry.OCCScaling")
     assert source.step_path is not None
-    model.occ.importShapes(str(source.step_path), highestDimOnly=True)
+    gmsh.option.setNumber("Geometry.OCCScaling", scale)
+    try:
+        model.occ.importShapes(str(source.step_path), highestDimOnly=True)
+    finally:
+        gmsh.option.setNumber("Geometry.OCCScaling", previous_scaling)
     model.occ.synchronize()
-    gmsh.option.setNumber("Geometry.OCCScaling", 1.0)
 
     available = {dim: [int(t) for _, t in model.getEntities(dim)] for dim in (3, 2, 1)}
     highest = next((dim for dim in (3, 2, 1) if available[dim]), 0)
@@ -1046,6 +1051,7 @@ class _PreviewData:
     interface_sides: dict[str, dict[str, Any]] = field(default_factory=dict)
     zero_flux: dict[str, Any] = field(default_factory=dict)
     surface_fields: list[str] = field(default_factory=list)
+    surface_field_bindings: list[dict[str, Any]] = field(default_factory=list)
     quality: dict[str, float] = field(default_factory=dict)
     exterior_coverage_fraction: float = 0.0
 
@@ -1554,32 +1560,75 @@ def _render_bc_preview(data: _PreviewData, path: Path) -> list[str]:
     return warnings
 
 
+def _surface_field_callout_lines(data: _PreviewData) -> list[str]:
+    lines: list[str] = []
+    for binding in data.surface_field_bindings:
+        if binding["kind"] == "interface":
+            text = (
+                f"{binding['field']} on interface {binding['region']} "
+                f"(plus={binding.get('plus_domain')}, minus={binding.get('minus_domain')})"
+            )
+        else:
+            text = f"{binding['field']} on exterior boundary {binding['region']}"
+        if binding.get("side"):
+            text += f" [side={binding['side']}]"
+        lines.append(text)
+    return lines
+
+
+def _render_3d_surface_fields(data: _PreviewData, path: Path, *, title: str) -> bool:
+    import pyvista as pv
+
+    pv.OFF_SCREEN = True
+    plotter = pv.Plotter(off_screen=True, window_size=(1000, 720))
+    legend: list[list[str]] = []
+    added = False
+    try:
+        for index, binding in enumerate(data.surface_field_bindings):
+            poly = _polydata(binding["polys"])
+            if poly is None:
+                continue
+            colour = _BC_COLORS[index % len(_BC_COLORS)]
+            plotter.add_mesh(
+                poly,
+                color=colour,
+                opacity=0.95,
+                show_edges=True,
+                edge_color="#333333",
+                line_width=0.6,
+            )
+            legend.append([f"{binding['field']} @ {binding['region']}", colour])
+            added = True
+        if not added:
+            return False
+        if legend:
+            plotter.add_legend(legend, bcolor="white", face="rectangle", loc="upper right")
+        plotter.add_text(title, font_size=8)
+        plotter.camera_position = "iso"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        plotter.screenshot(str(path))
+        return True
+    finally:
+        plotter.close()
+
+
 def _render_interface_callout(data: _PreviewData, path: Path) -> list[str]:
-    if not data.interfaces:
+    """Zoomed surface-field callout for interfaces *and* exterior boundaries."""
+    bindings = data.surface_field_bindings
+    if not bindings:
         return []
     warnings: list[str] = []
     scale = 1000.0
-    lines = []
-    for name, sides in data.interface_sides.items():
-        species = ", ".join(
-            f"{species_name} ({side})"
-            for species_name, side in (sides.get("species_sides") or {}).items()
-        )
-        text = f"{name}: plus={sides.get('plus_domain')} / minus={sides.get('minus_domain')}"
-        if species:
-            text += f" | species: {species}"
-        elif data.surface_fields:
-            text += f" | species: {', '.join(data.surface_fields)}"
-        lines.append(text)
-    title = "Interface callout - " + ("; ".join(lines) if lines else "declared interfaces")
+    lines = _surface_field_callout_lines(data)
+    title = "Surface-field callout - " + "; ".join(lines)
 
     if data.dimension == 3:
         try:
-            if _render_3d_pyvista(data, path, title=title, interfaces=True):
+            if _render_3d_surface_fields(data, path, title=title):
                 return warnings
         except Exception as exc:
             warnings.append(
-                f"PyVista interface callout failed ({exc}); fell back to Matplotlib"
+                f"PyVista surface-field callout failed ({exc}); fell back to Matplotlib"
             )
         _render_3d_matplotlib(data, path, title=title)
         return warnings
@@ -1589,9 +1638,23 @@ def _render_interface_callout(data: _PreviewData, path: Path) -> list[str]:
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch, Rectangle
 
-    figure = Figure(
-        figsize=_figure_size(data) if data.dimension == 2 else (8.8, 3.4), dpi=150
-    )
+    active_points = [
+        point for binding in bindings for polygon in binding["polys"] for point in polygon
+    ]
+    figure_height = 3.4
+    if data.dimension == 2 and active_points:
+        active_xs = [point[0] * scale for point in active_points]
+        active_ys = [point[1] * scale for point in active_points]
+        full_xs, full_ys = data.as_flat_xy()
+        full_span_x = (max(full_xs) - min(full_xs)) * scale if full_xs else 0.0
+        full_span_y = (max(full_ys) - min(full_ys)) * scale if full_ys else 0.0
+        pad_x = max((max(active_xs) - min(active_xs)) * 0.15, full_span_x * 0.05, 1e-9)
+        pad_y = max((max(active_ys) - min(active_ys)) * 0.50, full_span_y * 0.12, 1e-9)
+        window_x = (max(active_xs) - min(active_xs)) + 2.0 * pad_x
+        window_y = (max(active_ys) - min(active_ys)) + 2.0 * pad_y
+        aspect = max(window_x / max(window_y, 1e-12), 0.15)
+        figure_height = min(max(8.8 / aspect * 0.62 + 1.7, 3.0), 8.5)
+    figure = Figure(figsize=(8.8, figure_height), dpi=150)
     FigureCanvasAgg(figure)
     axes = figure.add_subplot(111)
     handles: list[Any] = []
@@ -1600,16 +1663,18 @@ def _render_interface_callout(data: _PreviewData, path: Path) -> list[str]:
     for index, (name, entry) in enumerate(data.subdomains.items()):
         colour = _COLORS[index % len(_COLORS)]
         if data.dimension == 2:
+            from matplotlib.collections import PolyCollection
+
             polygons = [
                 [(point[0] * scale, point[1] * scale) for point in polygon]
                 for polygon in entry["polys"]
                 if len(polygon) >= 3
             ]
             if polygons:
-                from matplotlib.collections import PolyCollection
-
                 axes.add_collection(
-                    PolyCollection(polygons, facecolors=colour, edgecolors="none", alpha=0.4)
+                    PolyCollection(
+                        polygons, facecolors=colour, edgecolors="none", alpha=0.3
+                    )
                 )
         else:
             xs = [point[0] * scale for polygon in entry["polys"] for point in polygon]
@@ -1621,55 +1686,73 @@ def _render_interface_callout(data: _PreviewData, path: Path) -> list[str]:
                         1.0,
                         facecolor=colour,
                         edgecolor="none",
-                        alpha=0.4,
+                        alpha=0.3,
                     )
                 )
-        handles.append(Patch(facecolor=colour, label=f"Subdomain {name}"))
+        handles.append(Patch(facecolor=colour, alpha=0.3, label=f"Subdomain {name}"))
         labels.append(f"Subdomain {name}")
 
-    for name, entry in data.interfaces.items():
+    # Full-mesh context in grey, then the active surface-field regions in colour.
+    for entry in data.boundaries.values():
         if data.dimension == 2:
             for polygon in entry["polys"]:
                 axes.plot(
                     [point[0] * scale for point in polygon],
                     [point[1] * scale for point in polygon],
-                    color=_INTERFACE_COLOR,
-                    linewidth=3.4,
+                    color="#9ca3af",
+                    linewidth=1.0,
+                )
+        else:
+            for polygon in entry["polys"]:
+                for point in polygon:
+                    axes.axvline(point[0] * scale, color="#9ca3af", linewidth=1.0)
+    for entry in data.interfaces.values():
+        if data.dimension == 2:
+            for polygon in entry["polys"]:
+                axes.plot(
+                    [point[0] * scale for point in polygon],
+                    [point[1] * scale for point in polygon],
+                    color="#9ca3af",
+                    linewidth=1.2,
+                    linestyle=":",
+                )
+        else:
+            for polygon in entry["polys"]:
+                for point in polygon:
+                    axes.axvline(
+                        point[0] * scale, color="#9ca3af", linewidth=1.2, linestyle=":"
+                    )
+
+    for index, binding in enumerate(bindings):
+        colour = _BC_COLORS[index % len(_BC_COLORS)]
+        if data.dimension == 2:
+            for polygon in binding["polys"]:
+                axes.plot(
+                    [point[0] * scale for point in polygon],
+                    [point[1] * scale for point in polygon],
+                    color=colour,
+                    linewidth=4.0,
                     solid_capstyle="round",
                 )
         else:
-            for polygon in entry["polys"]:
+            for polygon in binding["polys"]:
                 for point in polygon:
-                    axes.axvline(point[0] * scale, color=_INTERFACE_COLOR, linewidth=3.4)
-        handles.append(
-            Line2D([0], [0], color=_INTERFACE_COLOR, linewidth=3.4, label=f"Interface {name}")
-        )
-        labels.append(f"Interface {name}")
+                    axes.axvline(point[0] * scale, color=colour, linewidth=4.0)
+        label = f"{binding['field']} on {binding['kind']} {binding['region']}"
+        handles.append(Line2D([0], [0], color=colour, linewidth=4.0, label=label))
+        labels.append(label)
 
-    for boundary_name, entry in data.boundaries.items():
+    if active_points:
+        active_xs = [point[0] * scale for point in active_points]
+        active_ys = [point[1] * scale for point in active_points]
+        full_xs, full_ys = data.as_flat_xy()
+        full_span_x = (max(full_xs) - min(full_xs)) * scale if full_xs else 0.0
+        full_span_y = (max(full_ys) - min(full_ys)) * scale if full_ys else 0.0
+        pad_x = max((max(active_xs) - min(active_xs)) * 0.15, full_span_x * 0.05, 1e-9)
+        pad_y = max((max(active_ys) - min(active_ys)) * 0.50, full_span_y * 0.12, 1e-9)
+        axes.set_xlim(min(active_xs) - pad_x, max(active_xs) + pad_x)
         if data.dimension == 2:
-            for polygon in entry["polys"]:
-                axes.plot(
-                    [point[0] * scale for point in polygon],
-                    [point[1] * scale for point in polygon],
-                    color="#6b7280",
-                    linewidth=1.2,
-                )
-        else:
-            for polygon in entry["polys"]:
-                for point in polygon:
-                    axes.axvline(point[0] * scale, color="#6b7280", linewidth=1.1)
-    handles.append(Line2D([0], [0], color="#6b7280", linewidth=1.2, label="Boundary"))
-    labels.append("Boundary")
-
-    xs, ys = data.as_flat_xy()
-    if xs:
-        low_x, high_x = min(xs) * scale, max(xs) * scale
-        low_y, high_y = min(ys) * scale, max(ys) * scale
-        pad_x = max((high_x - low_x) * 0.06, 1e-6)
-        pad_y = max((high_y - low_y) * 0.08, 1e-6)
-        axes.set_xlim(low_x - pad_x, high_x + pad_x)
-        axes.set_ylim(low_y - pad_y, high_y + pad_y)
+            axes.set_ylim(min(active_ys) - pad_y, max(active_ys) + pad_y)
     if data.dimension == 2:
         axes.set_aspect("equal", adjustable="box")
         axes.set_xlabel("x [mm]")
@@ -1680,13 +1763,13 @@ def _render_interface_callout(data: _PreviewData, path: Path) -> list[str]:
         axes.set_xlabel("x [mm]")
     axes.set_title(title, fontsize=8.5, wrap=True)
     axes.grid(True, linestyle=":", linewidth=0.5, alpha=0.5)
-    figure.subplots_adjust(left=0.09, right=0.99, top=0.88, bottom=0.26)
+    figure.subplots_adjust(left=0.09, right=0.99, top=0.86, bottom=0.24)
     figure.legend(
         handles,
         labels,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.01),
-        ncol=4,
+        ncol=3,
         fontsize=7.5,
         frameon=False,
     )
@@ -1788,6 +1871,17 @@ def generate_mesh(
         body_name_map = _build_geometry(gmsh.model, source)
         report = resolve_tags(gmsh.model, dimension, spec_model, body_name_map)
         warnings.extend(report.warnings)
+        # A surface species must live on a declared internal interface or an
+        # exterior boundary; silently ignoring a typo would produce a mesh whose
+        # Gate B review cannot represent the species.
+        declared_surface_regions = {*report.interfaces, *report.boundaries}
+        for surface_field in spec_model.surface_fields:
+            if surface_field.interface not in declared_surface_regions:
+                raise MeshBindingError(
+                    f"surface field {surface_field.name!r} references "
+                    f"{surface_field.interface!r}, which is neither a declared interface "
+                    "nor a boundary on this mesh"
+                )
         if mesh_size is None:
             resolved_mesh_size = _derive_mesh_size(report)
         else:
@@ -1851,6 +1945,38 @@ def generate_mesh(
             }
         preview.interface_sides = dict(report.interface_sides)
         preview.surface_fields = [field.name for field in spec_model.surface_fields]
+        bindings: list[dict[str, Any]] = []
+        for surface_field in spec_model.surface_fields:
+            region = surface_field.interface
+            if region in preview.interfaces:
+                entry = preview.interfaces[region]
+                sides = report.interface_sides.get(region, {})
+                bindings.append(
+                    {
+                        "field": surface_field.name,
+                        "region": region,
+                        "kind": "interface",
+                        "side": (sides.get("species_sides") or {}).get(
+                            surface_field.name, ""
+                        ),
+                        "plus_domain": sides.get("plus_domain"),
+                        "minus_domain": sides.get("minus_domain"),
+                        "polys": entry["polys"],
+                    }
+                )
+            else:
+                bindings.append(
+                    {
+                        "field": surface_field.name,
+                        "region": region,
+                        "kind": "boundary",
+                        "side": "",
+                        "plus_domain": None,
+                        "minus_domain": None,
+                        "polys": preview.boundaries[region]["polys"],
+                    }
+                )
+        preview.surface_field_bindings = bindings
         preview.quality = dict(quality)
         preview.exterior_coverage_fraction = report.exterior_coverage_fraction
         gmsh.write(str(msh_path))
@@ -1879,12 +2005,6 @@ def generate_mesh(
                 f"{boundary_condition.boundary!r}, which is not a declared boundary or "
                 "interface on this mesh"
             )
-    for surface_field in spec_model.surface_fields:
-        if surface_field.interface not in report.interfaces:
-            warnings.append(
-                f"surface field {surface_field.name!r} references interface "
-                f"{surface_field.interface!r}, which is not declared on this mesh"
-            )
     warnings = list(dict.fromkeys(warnings))
 
     subdomain_volumes = _subdomain_volumes(report, source, preview)
@@ -1911,6 +2031,15 @@ def generate_mesh(
     predicate_report["local_refinements"] = applied_refinements
     predicate_report["mesh_size"] = resolved_mesh_size
     predicate_report["dolfinx"] = verification
+    predicate_report["surface_fields"] = [
+        {
+            "field": binding["field"],
+            "region": binding["region"],
+            "kind": binding["kind"],
+            "side": binding["side"],
+        }
+        for binding in preview.surface_field_bindings
+    ]
     predicate_report["source"] = {
         "kind": source.kind,
         "cad_unit": source.cad_unit,
@@ -1948,7 +2077,7 @@ def generate_mesh(
     warnings.extend(_render_bc_preview(preview, bc_preview_path))
 
     interface_callout_path: Path | None = None
-    if spec_model.surface_fields and report.interfaces:
+    if spec_model.surface_fields:
         interface_callout_path = mesh_dir / INTERFACE_CALLOUT_FILENAME
         warnings.extend(_render_interface_callout(preview, interface_callout_path))
 
@@ -2006,6 +2135,15 @@ def generate_mesh(
         "interface_sides": {
             name: dict(sides) for name, sides in interface_sides.items()
         },
+        "surface_fields": [
+            {
+                "field": binding["field"],
+                "region": binding["region"],
+                "kind": binding["kind"],
+                "side": binding["side"],
+            }
+            for binding in preview.surface_field_bindings
+        ],
         "tagged_measures": {
             name: _rounded(value) for name, value in tagged_measures.items()
         },

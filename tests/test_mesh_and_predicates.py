@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from physim_mcp.geometry.gmsh_native import build_native_geometry
+from physim_mcp.geometry.service import geometry_build
 from physim_mcp.mesh.mesher import MeshBindingError, generate_mesh
 from physim_mcp.mesh.predicates import (
     build_predicate_context,
@@ -130,6 +131,33 @@ def geom_1d(tmp_path):
         },
         tmp_path / "geometry",
     )
+
+
+_SOLIDCRAFT_PAYLOAD = {
+    "parameters": {"film_h": "1 mm", "width": "10 mm"},
+    "commands": [
+        {
+            "command": "solid.box",
+            "params": {
+                "body_name": "Substrate",
+                "corner": [0, 0, 0],
+                "length": "width",
+                "width": "width",
+                "height": "2 mm",
+            },
+        },
+        {
+            "command": "solid.box",
+            "params": {
+                "body_name": "SensingFilm",
+                "corner": [0, 0, "2 mm"],
+                "length": "width",
+                "width": "width",
+                "height": "film_h",
+            },
+        },
+    ],
+}
 
 
 _STEP_SCRIPT = textwrap.dedent(
@@ -480,6 +508,36 @@ def test_mesher_falls_back_to_project_source_meta(tmp_path, spec_3d, step_files)
     assert art.warnings  # missing artifact names are reported, never silent
 
 
+@pytest.mark.asyncio
+async def test_real_solidcraft_step_meshes_conformally(tmp_path, spec_3d):
+    """End-to-end: real solidcraft-cli build -> STEP import -> conformal 3D mesh."""
+    geom = await geometry_build(
+        tmp_path,
+        mode="solidcraft_commands",
+        payload=_SOLIDCRAFT_PAYLOAD,
+        spec=None,
+    )
+    assert geom.source_kind == "sc"
+    assert geom.cad_unit == "mm"
+    assert geom.model_step is not None and geom.model_step.exists()
+
+    art = generate_mesh(tmp_path, spec_3d, geom, mesh_size=1e-3)
+    assert art.dimension == 3
+    assert set(art.subdomain_tags) == {"Substrate", "SensingFilm"}
+    assert art.interface_tags["FilmSubInterface"] > 0
+    assert art.tagged_measures["Substrate"] == pytest.approx(2e-7, rel=1e-6)
+    assert art.tagged_measures["SensingFilm"] == pytest.approx(1e-7, rel=1e-6)
+    assert art.tagged_measures["FilmSubInterface"] == pytest.approx(1e-4, rel=1e-6)
+    assert art.exterior_coverage_fraction == pytest.approx(1.0)
+
+    data = _read_mesh(art.msh_path, 3)
+    coordinates = data.mesh.geometry.x
+    assert coordinates[:, 2].max() == pytest.approx(3e-3, rel=1e-9)
+    assert coordinates[:, 2].min() == pytest.approx(0.0, abs=1e-12)
+    assert _tag_values(data.cell_tags).issuperset(art.subdomain_tags.values())
+    assert _facet_cell_link_counts(data, art.interface_tags["FilmSubInterface"]) == {2}
+
+
 # ---------------------------------------------------------------------------
 # 1D layered stack
 # ---------------------------------------------------------------------------
@@ -564,6 +622,33 @@ def test_default_zero_flux_waives_coverage_and_tags_remaining_facets(tmp_path, s
     assert zero_flux_tag in _tag_values(data.facet_tags)
 
 
+def test_surface_field_on_exterior_boundary_emits_callout(tmp_path, spec_2d, geom_2d):
+    spec = spec_2d.model_copy(deep=True)
+    spec.surface_fields = [
+        SurfaceFieldSpec(name="theta_edge", interface="Top", representation="coverage")
+    ]
+    art = generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
+    assert art.interface_callout_png is not None
+    assert art.interface_callout_png.exists()
+    assert (tmp_path / "mesh/interface_callout.png").exists()
+
+    payload = json.loads((tmp_path / "mesh/submeshes.json").read_text(encoding="utf-8"))
+    assert payload["surface_fields"] == [
+        {"field": "theta_edge", "region": "Top", "kind": "boundary", "side": ""}
+    ]
+    assert payload["predicate_report"]["surface_fields"][0]["kind"] == "boundary"
+
+
+def test_unknown_surface_field_region_raises(tmp_path, spec_2d, geom_2d):
+    spec = spec_2d.model_copy(deep=True)
+    spec.surface_fields = [SurfaceFieldSpec(name="theta_bad", interface="GhostInterface")]
+    with pytest.raises(
+        MeshBindingError, match="neither a declared interface nor a boundary"
+    ):
+        generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
+    assert not (tmp_path / "mesh/domain.msh").exists()
+
+
 def test_uncovered_exterior_facets_raise_without_default_zero_flux(tmp_path, spec_2d, geom_2d):
     spec = spec_2d.model_copy(deep=True)
     spec.boundaries = [boundary for boundary in spec.boundaries if boundary.name != "Top"]
@@ -590,11 +675,35 @@ def test_empty_boundary_predicate_matches_zero(tmp_path, spec_2d, geom_2d):
         generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
 
 
-def test_interface_between_wrong_domains_matches_zero(tmp_path, spec_2d, geom_2d):
+def test_interface_between_non_touching_domains_matches_zero(tmp_path, spec_2d, geom_2d):
     spec = spec_2d.model_copy(deep=True)
-    spec.interfaces[0].predicate = {"type": "interface", "between": ["Substrate", "Substrate"]}
+    # A declared (plus, minus) pair that does not share facets must not bind.
+    spec.interfaces[0].minus_domain = "GhostBody"
+    spec.interfaces[0].predicate = {}
     with pytest.raises(MeshBindingError, match="matched 0"):
         generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
+
+
+def test_interface_between_must_match_declared_plus_minus_pair(tmp_path, spec_2d, geom_2d):
+    conflicting = spec_2d.model_copy(deep=True)
+    conflicting.interfaces[0].predicate = {
+        "type": "interface",
+        "between": ["SensingFilm", "GhostBody"],
+    }
+    with pytest.raises(MeshBindingError, match="conflicts with"):
+        generate_mesh(tmp_path / "conflict", conflicting, geom_2d, mesh_size=1e-4)
+
+    # A reversed pair is the same interface: it must be accepted, and the
+    # published plus/minus sides stay those of the declaration.
+    reversed_spec = spec_2d.model_copy(deep=True)
+    reversed_spec.interfaces[0].predicate = {
+        "type": "interface",
+        "between": ["Substrate", "SensingFilm"],
+    }
+    art = generate_mesh(tmp_path / "reversed", reversed_spec, geom_2d, mesh_size=1e-4)
+    assert art.interface_sides["CatalyticInterface"]["plus_domain"] == "SensingFilm"
+    assert art.interface_sides["CatalyticInterface"]["minus_domain"] == "Substrate"
+    assert art.interface_tags["CatalyticInterface"] > 0
 
 
 def test_overlapping_subdomains_raise(tmp_path, spec_2d, geom_2d):
@@ -766,6 +875,15 @@ def test_predicate_kinds_match_expected_entities(predicate_model):
     z_zero = match_predicate(context, {"type": "plane", "axis": "z", "position": 0.0, "tol": 1e-9})
     assert set(z_zero) == {*predicate_model["bottom_cap"], *predicate_model["box_bottom"]}
 
+    # The cylindrical wall's seam vertices all sit on x = r, but the wall is
+    # not planar: a plane predicate there must reject it (and the caps, whose
+    # centre of mass is on the axis rather than at x = r).
+    seam_plane = match_predicate(
+        context, {"type": "plane", "axis": "x", "position": 1e-3, "tol": 1e-9}
+    )
+    assert predicate_model["lateral"][0] not in seam_plane
+    assert seam_plane == []
+
     box_volume = match_predicate(
         context,
         {
@@ -825,6 +943,7 @@ def test_resolve_tags_reports_coverage_and_zero_flux(predicate_model):
 
 
 def test_local_refinements_are_applied_and_recorded(tmp_path, spec_2d, geom_2d):
+    baseline = generate_mesh(tmp_path / "baseline", spec_2d, geom_2d, mesh_size=1e-4)
     art = generate_mesh(
         tmp_path,
         spec_2d,
@@ -837,6 +956,8 @@ def test_local_refinements_are_applied_and_recorded(tmp_path, spec_2d, geom_2d):
     assert art.local_refinements[0]["size"] == pytest.approx(2e-5)
     assert art.local_refinements[0]["entity_count"] > 0
     assert art.msh_path.exists()
+    # Refining the interface with the same global mesh_size must add cells.
+    assert art.quality["n_cells"] > baseline.quality["n_cells"]
 
 
 def test_local_refinement_with_unknown_name_raises(tmp_path, spec_2d, geom_2d):

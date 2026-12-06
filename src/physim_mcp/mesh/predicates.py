@@ -434,6 +434,68 @@ def _axis_coordinate(
     return point[index] - origin[index]
 
 
+_PLANAR_3D_TYPES = {"plane", "unknown"}
+
+
+def _center_of_mass(
+    context: PredicateContext, dim: int, tag: int
+) -> tuple[float, float, float] | None:
+    try:
+        values = context.model.occ.getCenterOfMass(int(dim), int(tag))
+    except Exception:  # pragma: no cover - defensive for exotic kernels
+        return None
+    if values is None or len(values) < 3:
+        return None
+    return (float(values[0]), float(values[1]), float(values[2]))
+
+
+def _plane_matches_entity(
+    context: PredicateContext,
+    dim: int,
+    tag: int,
+    axis: str,
+    origin: Sequence[float],
+    target: float,
+    tolerance: float,
+) -> bool:
+    """Conservative planarity test for one candidate entity.
+
+    Corner points alone are not enough: a cylindrical wall's seam vertices can
+    all lie on ``x = r`` even though the wall spans ``-r .. r``.  In 3D we
+    therefore require an OCC ``Plane`` type when type information is available,
+    a thin exact extent along the plane normal, and a centre of mass on the
+    plane.  Curves in 2D keep their exact point test but are required to be a
+    line/trimmed curve unless their extent along the axis is negligible.
+    """
+    points = context.boundary_points(dim, tag)
+    if not points:
+        return False
+    if not all(
+        abs(_axis_coordinate(point, axis, origin) - target) <= tolerance
+        for point in points
+    ):
+        return False
+
+    entity_type = context.entity_type(dim, tag).strip().lower()
+    if dim == 2:
+        if entity_type and entity_type not in _PLANAR_3D_TYPES:
+            return False
+        coordinates = [_axis_coordinate(point, axis, origin) for point in points]
+        if max(coordinates) - min(coordinates) > 2.0 * tolerance:
+            return False
+        center = _center_of_mass(context, dim, tag)
+        if center is not None:
+            center_coordinate = _axis_coordinate(center, axis, origin)
+            if abs(center_coordinate - target) > tolerance:
+                return False
+    elif dim == 1:
+        if entity_type and entity_type not in {"line", "trimmedcurve", "unknown"}:
+            coordinates = [_axis_coordinate(point, axis, origin) for point in points]
+            if max(coordinates) - min(coordinates) > 2.0 * tolerance:
+                return False
+    return True
+
+
 def _match_plane(
     context: PredicateContext, predicate: Mapping[str, Any], *, target_dim: int
 ) -> list[int]:
@@ -485,12 +547,8 @@ def _match_plane(
     for tag in candidates:
         if not qualifies(tag):
             continue
-        points = context.boundary_points(target_dim, tag)
-        if not points:
-            continue
-        if all(
-            abs(_axis_coordinate(point, axis, origin) - target) <= effective_tol
-            for point in points
+        if _plane_matches_entity(
+            context, target_dim, tag, axis, origin, target, effective_tol
         ):
             matched.append(tag)
     return matched
@@ -779,14 +837,37 @@ class TagResolutionReport:
 
 
 def _measure(context: PredicateContext, dim: int, tags: Sequence[int]) -> MatchRecord:
+    """Exact SI measure of every entity in a group.
+
+    0D entities (point boundaries/interfaces of 1D meshes) have no length, area
+    or volume; they are counted instead of asking OCC for a zero mass.  For
+    dimensions >= 1 a failed or degenerate measurement means the geometry is
+    broken, so it is surfaced instead of silently shrinking the checksum.
+    """
+    sorted_tags = tuple(sorted(int(tag) for tag in tags))
+    if dim == 0:
+        return MatchRecord(
+            tags=sorted_tags,
+            measure=float(len(sorted_tags)),
+            measure_kind="point_count",
+        )
     total = 0.0
-    for tag in tags:
+    for tag in sorted_tags:
         try:
-            total += float(context.model.occ.getMass(dim, int(tag)))
-        except Exception:  # pragma: no cover - 0D points report zero mass anyway
-            continue
+            value = float(context.model.occ.getMass(dim, int(tag)))
+        except Exception as exc:
+            raise MeshBindingError(
+                f"could not measure {dim}D entity {tag} for the {_MEASURE_KIND.get(dim, '')} "
+                f"checksum: {exc}"
+            ) from exc
+        if not math.isfinite(value) or value <= 0.0:
+            raise MeshBindingError(
+                f"{dim}D entity {tag} has an invalid {_MEASURE_KIND.get(dim, '')} "
+                f"measure {value!r}; the geometry is degenerate"
+            )
+        total += value
     return MatchRecord(
-        tags=tuple(sorted(int(tag) for tag in tags)),
+        tags=sorted_tags,
         measure=total,
         measure_kind=_MEASURE_KIND.get(dim, ""),
     )
@@ -881,27 +962,47 @@ def resolve_tags(
                 f"duplicate interface declaration {interface.name!r}; "
                 "each interface group must be declared exactly once"
             )
+        declared_pair = (interface.plus_domain, interface.minus_domain)
+        declared_keys = {_name_key(declared_pair[0]), _name_key(declared_pair[1])}
         predicate = dict(interface.predicate or {})
+        explicit_between = predicate.get("between", predicate.get("domains"))
+        if explicit_between is not None:
+            if isinstance(explicit_between, (str, bytes)):
+                raise MeshBindingError(
+                    f"interface {interface.name!r}: predicate['between'] must be a list "
+                    "of two domain names"
+                )
+            explicit_pair = list(explicit_between)
+            if len(explicit_pair) != 2:
+                raise MeshBindingError(
+                    f"interface {interface.name!r}: predicate['between'] needs exactly two "
+                    f"domain names, got {explicit_between!r}"
+                )
+            explicit_keys = {_name_key(explicit_pair[0]), _name_key(explicit_pair[1])}
+            if explicit_keys != declared_keys:
+                # A reversed pair is the same interface; anything else would let
+                # the predicate certify a different pair than interface_sides,
+                # plus_tag and minus_tag publish.
+                raise MeshBindingError(
+                    f"interface {interface.name!r}: predicate['between'] {explicit_pair!r} "
+                    f"conflicts with (plus_domain, minus_domain) = "
+                    f"({declared_pair[0]!r}, {declared_pair[1]!r}); only a reversal of the "
+                    "declared pair is allowed"
+                )
         if not predicate:
-            predicate = {
-                "type": "interface",
-                "between": [interface.plus_domain, interface.minus_domain],
-            }
-        elif str(predicate.get("type", "interface")).lower() == "interface" and not (
-            "between" in predicate or "domains" in predicate
+            predicate = {"type": "interface", "between": list(declared_pair)}
+        elif (
+            str(predicate.get("type", "interface")).lower() == "interface"
+            and explicit_between is None
         ):
-            predicate["between"] = [interface.plus_domain, interface.minus_domain]
-        between = predicate.get("between", predicate.get("domains")) or [
-            interface.plus_domain,
-            interface.minus_domain,
-        ]
+            predicate["between"] = list(declared_pair)
         tags = match_predicate(context, predicate, target_dim=facet_dim)
         if not tags:
             raise MeshBindingError(
                 f"interface {interface.name!r} matched 0 interior facets between "
-                f"{list(between)!r}; the declared plus/minus bodies may be detached"
+                f"{list(declared_pair)!r}; the declared plus/minus bodies may be detached"
             )
-        expected = {_name_key(between[0]), _name_key(between[1])}
+        expected = declared_keys
         for tag in tags:
             if tag in interface_owner:
                 raise MeshBindingError(
@@ -917,7 +1018,8 @@ def resolve_tags(
             if len(adjacent) != 2 or actual != expected:
                 raise MeshBindingError(
                     f"interface {interface.name!r} adjacency mismatch on facet {tag}: "
-                    f"declared between {list(between)!r} but the facet is shared by "
+                    f"declared (plus_domain, minus_domain) = {list(declared_pair)!r} but "
+                    "the facet is shared by "
                     f"{[context.entity_names.get(entity, f'Body{entity}') for entity in adjacent]!r}"
                 )
         interface_facets.update(tags)
