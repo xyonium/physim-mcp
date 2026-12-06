@@ -1819,7 +1819,13 @@ def generate_mesh(
             ]
             preview.subdomains[name] = {
                 "physical_tag": tag,
-                "polys": _collect_group_polys(dimension, tag, coordinate_map),
+                # 3D cell polygons are never rendered; collecting them would
+                # waste memory on large meshes. Exterior faces are enough.
+                "polys": (
+                    _collect_group_polys(dimension, tag, coordinate_map)
+                    if dimension < 3
+                    else []
+                ),
                 "exterior_polys": _collect_entity_polys(
                     facet_dimension, exterior_facets, coordinate_map
                 ),

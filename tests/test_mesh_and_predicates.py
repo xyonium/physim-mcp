@@ -611,6 +611,33 @@ def test_boundary_claiming_an_interface_facet_raises(tmp_path, spec_2d, geom_2d)
         generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
 
 
+def test_duplicate_and_overlapping_declarations_raise(tmp_path, spec_2d, geom_2d):
+    duplicate_subdomain = spec_2d.model_copy(deep=True)
+    duplicate_subdomain.subdomains.append(
+        duplicate_subdomain.subdomains[0].model_copy(deep=True)
+    )
+    with pytest.raises(MeshBindingError, match="duplicate subdomain"):
+        generate_mesh(tmp_path / "dup_sub", duplicate_subdomain, geom_2d, mesh_size=1e-4)
+
+    duplicate_interface = spec_2d.model_copy(deep=True)
+    duplicate_interface.interfaces.append(
+        duplicate_interface.interfaces[0].model_copy(deep=True)
+    )
+    with pytest.raises(MeshBindingError, match="duplicate interface"):
+        generate_mesh(tmp_path / "dup_itf", duplicate_interface, geom_2d, mesh_size=1e-4)
+
+    overlapping_interface = spec_2d.model_copy(deep=True)
+    overlapping_interface.interfaces.append(
+        InterfaceSideSpec(
+            name="SecondInterface",
+            plus_domain="SensingFilm",
+            minus_domain="Substrate",
+        )
+    )
+    with pytest.raises(MeshBindingError, match="interface overlap"):
+        generate_mesh(tmp_path / "overlap_itf", overlapping_interface, geom_2d, mesh_size=1e-4)
+
+
 def test_unsupported_predicate_type_raises(tmp_path, spec_2d, geom_2d):
     spec = spec_2d.model_copy(deep=True)
     spec.subdomains[0].predicate = {"type": "hyperbolic_paraboloid"}

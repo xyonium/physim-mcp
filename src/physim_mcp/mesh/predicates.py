@@ -816,6 +816,11 @@ def resolve_tags(
     subdomains: dict[str, MatchRecord] = {}
     claimed_by: dict[int, str] = {}
     for subdomain in getattr(spec, "subdomains", ()) or ():
+        if subdomain.name in subdomains:
+            raise MeshBindingError(
+                f"duplicate subdomain declaration {subdomain.name!r}; "
+                "each region must be declared exactly once"
+            )
         predicate = dict(subdomain.predicate or {})
         tags = match_predicate(
             context, predicate, target_dim=dim, default_name=subdomain.name
@@ -839,6 +844,11 @@ def resolve_tags(
     boundary_owner: dict[int, str] = {}
     boundary_facets: set[int] = set()
     for boundary in getattr(spec, "boundaries", ()) or ():
+        if boundary.name in boundaries:
+            raise MeshBindingError(
+                f"duplicate boundary declaration {boundary.name!r}; "
+                "each BC group must be declared exactly once"
+            )
         predicate = dict(boundary.predicate or {})
         if not predicate:
             raise MeshBindingError(
@@ -864,7 +874,13 @@ def resolve_tags(
     interfaces: dict[str, MatchRecord] = {}
     interface_sides: dict[str, dict[str, Any]] = {}
     interface_facets: set[int] = set()
+    interface_owner: dict[int, str] = {}
     for interface in getattr(spec, "interfaces", ()) or ():
+        if interface.name in interfaces:
+            raise MeshBindingError(
+                f"duplicate interface declaration {interface.name!r}; "
+                "each interface group must be declared exactly once"
+            )
         predicate = dict(interface.predicate or {})
         if not predicate:
             predicate = {
@@ -887,6 +903,12 @@ def resolve_tags(
             )
         expected = {_name_key(between[0]), _name_key(between[1])}
         for tag in tags:
+            if tag in interface_owner:
+                raise MeshBindingError(
+                    f"interface overlap: {interface.name!r} and {interface_owner[tag]!r} "
+                    f"both match facet {tag}"
+                )
+            interface_owner[tag] = interface.name
             adjacent = context.adjacency.get(tag, ())
             actual = {
                 _name_key(context.entity_names.get(entity, "")) for entity in adjacent
