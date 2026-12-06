@@ -224,6 +224,12 @@ class PredicateContext:
             return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         return tuple(float(value) for value in values)  # type: ignore[return-value]
 
+    def occ_bbox(
+        self, dim: int, tag: int
+    ) -> tuple[float, float, float, float, float, float]:
+        """Raw OCC bounding box (inflated by OCC's own ~1e-7 model-unit tolerance)."""
+        return self._raw_bbox(int(dim), int(tag))
+
     def bbox(self, dim: int, tag: int) -> tuple[float, float, float, float, float, float]:
         """Tight bounding box derived from exact corner points."""
         points = self.boundary_points(dim, tag)
@@ -435,6 +441,18 @@ def _axis_coordinate(
 
 
 _PLANAR_3D_TYPES = {"plane", "unknown"}
+_CURVED_1D_TYPES = (
+    "circle",
+    "ellipse",
+    "parabola",
+    "hyperbola",
+    "bspline",
+    "bezier",
+)
+#: OCC pads every ``getBoundingBox`` result by roughly 1e-7 model units.  The
+#: planarity check must allow for that pad or a genuine plane at the target
+#: coordinate would be rejected by its own kernel tolerance.
+_OCC_BBOX_PAD = 2.0e-7
 
 
 def _center_of_mass(
@@ -449,6 +467,26 @@ def _center_of_mass(
     return (float(values[0]), float(values[1]), float(values[2]))
 
 
+def _bbox_axis_extent(
+    context: PredicateContext,
+    dim: int,
+    tag: int,
+    axis: str,
+    origin: Sequence[float],
+) -> tuple[float, float]:
+    """Extent of the raw OCC bounding box along a plane's normal coordinate."""
+    bbox = context.occ_bbox(dim, tag)
+    if axis != "r":
+        index = _AXIS_INDEX[axis]
+        return bbox[index], bbox[index + 3]
+    # axis "r": use the radial distance of the eight padded box corners.
+    radii = [
+        math.hypot(point[0] - origin[0], point[1] - origin[1])
+        for point in _bbox_corners(bbox)
+    ]
+    return min(radii), max(radii)
+
+
 def _plane_matches_entity(
     context: PredicateContext,
     dim: int,
@@ -461,11 +499,14 @@ def _plane_matches_entity(
     """Conservative planarity test for one candidate entity.
 
     Corner points alone are not enough: a cylindrical wall's seam vertices can
-    all lie on ``x = r`` even though the wall spans ``-r .. r``.  In 3D we
-    therefore require an OCC ``Plane`` type when type information is available,
-    a thin exact extent along the plane normal, and a centre of mass on the
-    plane.  Curves in 2D keep their exact point test but are required to be a
-    line/trimmed curve unless their extent along the axis is negligible.
+    all lie on ``x = r`` although the wall spans ``-r .. r``, and a 2D circular
+    arc can have both endpoints on ``y = 0`` while bulging far away from it.
+
+    The entity's real bounding extent (from ``gmsh.model.getBoundingBox``) must
+    be thin around the target, its centre of mass must lie on the plane, and
+    known curved OCC types are rejected outright.  When the kernel reports no
+    type, the bbox/centre-of-mass evidence has to carry the decision; a missing
+    centre of mass is only tolerated for an explicit OCC ``Plane``.
     """
     points = context.boundary_points(dim, tag)
     if not points:
@@ -475,25 +516,39 @@ def _plane_matches_entity(
         for point in points
     ):
         return False
+    if dim == 0:
+        return True
+
+    axis_min, axis_max = _bbox_axis_extent(context, dim, tag, axis, origin)
+    bbox_tolerance = max(tolerance, _OCC_BBOX_PAD)
+    if abs(axis_min - target) > bbox_tolerance:
+        return False
+    if abs(axis_max - target) > bbox_tolerance:
+        return False
+    if axis_max - axis_min > 2.0 * bbox_tolerance:
+        return False
 
     entity_type = context.entity_type(dim, tag).strip().lower()
     if dim == 2:
+        # 3D faces: only an OCC plane (or a kernel without type information)
+        # can be a boundary plane.
         if entity_type and entity_type not in _PLANAR_3D_TYPES:
             return False
-        coordinates = [_axis_coordinate(point, axis, origin) for point in points]
-        if max(coordinates) - min(coordinates) > 2.0 * tolerance:
-            return False
-        center = _center_of_mass(context, dim, tag)
-        if center is not None:
-            center_coordinate = _axis_coordinate(center, axis, origin)
-            if abs(center_coordinate - target) > tolerance:
-                return False
     elif dim == 1:
+        # 2D curves: arcs/ellipses/BSplines can share both endpoints on a
+        # plane while the curve itself leaves it.
+        if any(kind in entity_type for kind in _CURVED_1D_TYPES):
+            return False
         if entity_type and entity_type not in {"line", "trimmedcurve", "unknown"}:
-            coordinates = [_axis_coordinate(point, axis, origin) for point in points]
-            if max(coordinates) - min(coordinates) > 2.0 * tolerance:
-                return False
-    return True
+            return False
+
+    center = _center_of_mass(context, dim, tag)
+    if center is None:
+        # Without a centre of mass, planarity is unproven unless OCC explicitly
+        # told us this is a Plane.
+        return entity_type == "plane"
+    center_coordinate = _axis_coordinate(center, axis, origin)
+    return abs(center_coordinate - target) <= tolerance
 
 
 def _match_plane(
@@ -967,17 +1022,15 @@ def resolve_tags(
         predicate = dict(interface.predicate or {})
         explicit_between = predicate.get("between", predicate.get("domains"))
         if explicit_between is not None:
-            if isinstance(explicit_between, (str, bytes)):
+            if (
+                not isinstance(explicit_between, (list, tuple))
+                or len(explicit_between) != 2
+            ):
                 raise MeshBindingError(
-                    f"interface {interface.name!r}: predicate['between'] must be a list "
-                    "of two domain names"
+                    f"interface {interface.name!r}: predicate['between'] must be a list or "
+                    f"tuple of two domain names, got {explicit_between!r}"
                 )
-            explicit_pair = list(explicit_between)
-            if len(explicit_pair) != 2:
-                raise MeshBindingError(
-                    f"interface {interface.name!r}: predicate['between'] needs exactly two "
-                    f"domain names, got {explicit_between!r}"
-                )
+            explicit_pair = [str(item) for item in explicit_between]
             explicit_keys = {_name_key(explicit_pair[0]), _name_key(explicit_pair[1])}
             if explicit_keys != declared_keys:
                 # A reversed pair is the same interface; anything else would let

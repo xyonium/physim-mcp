@@ -30,6 +30,7 @@ from physim_mcp.geometry.gmsh_native import build_native_geometry
 from physim_mcp.geometry.service import geometry_build
 from physim_mcp.mesh.mesher import MeshBindingError, generate_mesh
 from physim_mcp.mesh.predicates import (
+    _plane_matches_entity,
     build_predicate_context,
     match_predicate,
     normalise_entity_name,
@@ -706,6 +707,14 @@ def test_interface_between_must_match_declared_plus_minus_pair(tmp_path, spec_2d
     assert art.interface_tags["CatalyticInterface"] > 0
 
 
+def test_interface_between_non_sequence_raises_binding_error(tmp_path, spec_2d, geom_2d):
+    spec = spec_2d.model_copy(deep=True)
+    spec.interfaces[0].predicate = {"type": "interface", "between": 1}
+    with pytest.raises(MeshBindingError, match="list or tuple of two"):
+        generate_mesh(tmp_path, spec, geom_2d, mesh_size=1e-4)
+    assert not (tmp_path / "mesh/domain.msh").exists()
+
+
 def test_overlapping_subdomains_raise(tmp_path, spec_2d, geom_2d):
     spec = spec_2d.model_copy(deep=True)
     spec.subdomains[1].predicate = {"type": "volume_by_name", "name": "Substrate"}
@@ -904,6 +913,81 @@ def test_predicate_kinds_match_expected_entities(predicate_model):
     assert normalise_entity_name("Shapes/Substrate") == "Substrate"
     assert normalise_entity_name("  Film ") == "Film"
     assert normalise_entity_name("") == ""
+
+
+def test_plane_predicate_rejects_curved_2d_arc_with_endpoints_on_plane():
+    """A semicircular arc whose endpoints lie on y=0 must not be tagged as a BC."""
+    import gmsh
+
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setNumber("General.Verbosity", 2)
+    try:
+        gmsh.model.add("arc-fixture")
+        radius = 1e-3
+        center = gmsh.model.occ.addPoint(0.0, 0.0, 0.0)
+        start = gmsh.model.occ.addPoint(radius, 0.0, 0.0)
+        end = gmsh.model.occ.addPoint(-radius, 0.0, 0.0)
+        gmsh.model.occ.addCircleArc(start, center, end)  # endpoints on y=0, bulges off it
+        chord = gmsh.model.occ.addLine(start, end)
+        gmsh.model.occ.synchronize()
+        types = {tag: gmsh.model.getType(1, tag) for _, tag in gmsh.model.getEntities(1)}
+        arcs = [tag for tag, kind in types.items() if kind == "Circle"]
+        lines = [tag for tag, kind in types.items() if kind == "Line"]
+        assert arcs and lines and chord in lines
+
+        context = build_predicate_context(gmsh.model, 2, {})
+        matches = match_predicate(
+            context, {"type": "plane", "axis": "y", "position": 0.0, "tol": 1e-9}
+        )
+        assert set(matches) == set(lines)
+        assert not set(arcs) & set(matches)
+    finally:
+        gmsh.finalize()
+
+
+def test_plane_rejects_untyped_curved_entity_and_missing_center_of_mass(
+    predicate_model, monkeypatch
+):
+    from physim_mcp.mesh import predicates as predicates_module
+
+    context = build_predicate_context(
+        predicate_model["model"],
+        3,
+        {name: [tag] for name, tag in predicate_model["volumes"].items()},
+    )
+    lateral = predicate_model["lateral"][0]
+
+    # No type information: the bounding extent alone must reject the wall.
+    context._types[(2, lateral)] = "Unknown"
+    assert (
+        _plane_matches_entity(
+            context, 2, lateral, "x", (0.0, 0.0, 0.0), 1e-3, 1e-9
+        )
+        is False
+    )
+
+    # If the centre of mass cannot be queried, a non-Plane type is unproven.
+    monkeypatch.setattr(
+        predicates_module, "_center_of_mass", lambda *args, **kwargs: None
+    )
+    context._types[(2, lateral)] = "Unknown"
+    assert (
+        _plane_matches_entity(
+            context, 2, lateral, "x", (0.0, 0.0, 0.0), 1e-3, 1e-9
+        )
+        is False
+    )
+
+    # An explicit OCC Plane remains accepted when the centre of mass is missing.
+    cap = predicate_model["bottom_cap"][0]
+    context._types[(2, cap)] = "Plane"
+    assert (
+        _plane_matches_entity(
+            context, 2, cap, "z", (0.0, 0.0, 0.0), 0.0, 1e-9
+        )
+        is True
+    )
 
 
 def test_resolve_tags_reports_coverage_and_zero_flux(predicate_model):
