@@ -827,3 +827,37 @@ def test_optional_refinement_check_reports_observable_drift(tmp_path):
     # Uniform steady diffusion is reproduced exactly on the refined mesh.
     assert check["relative_change"]["c_A_avg"] < 1.0e-10
     assert (tmp_path / "refined" / "refinement_check" / "manifest.json").is_file()
+
+# ---------------------------------------------------------------------------
+# 6. Adapter contract: protocol, registry and spec validation
+# ---------------------------------------------------------------------------
+
+
+def test_adapter_protocol_registry_and_spec_validation(tmp_path):
+    from physim_mcp.solver import default_registry
+    from physim_mcp.solver.protocol import SolverAdapter
+
+    adapter = FenicsxMixedDomainSensorAdapter()
+    assert isinstance(adapter, SolverAdapter)
+    assert adapter.name == "fenicsx_sensor"
+    assert adapter.supported_domains == ("sensor_rd",)
+    assert adapter.execution_mode == "native"
+
+    registry = default_registry()
+    assert registry.names() == ("fenicsx_sensor",)
+    assert registry.find_for_domain("sensor_rd") is registry.get("fenicsx_sensor")
+
+    good = _steady_diffusion_spec()
+    assert [issue for issue in adapter.validate_spec(good) if issue.severity == "error"] == []
+
+    empty = ProjectSpec(name="empty", domain="sensor_rd", dimension=1)
+    codes = {issue.code for issue in adapter.validate_spec(empty) if issue.severity == "error"}
+    assert "no_fields" in codes and "missing_t_end" in codes
+    mesh = _build_mesh(tmp_path, good, _one_d_geometry())
+    with pytest.raises(ValueError, match="cannot prepare a run"):
+        adapter.prepare_run(empty, mesh, None, tmp_path / "bad")
+
+    bad_domain = good.model_copy(update={"domain": "structural"})
+    assert any(
+        issue.code == "adapter_domain" for issue in adapter.validate_spec(bad_domain)
+    )
