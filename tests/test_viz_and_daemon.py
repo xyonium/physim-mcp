@@ -1,0 +1,1097 @@
+"""Task 9 acceptance tests: visualization bundler, viewer daemon and HTML export.
+
+The suite pins the whole visualization contract the MCP server (Task 10) and the
+end-to-end benchmarks (Task 11) consume:
+
+* only a *terminal, successful* run may be visualized: a missing, corrupt,
+  ``RUNNING`` / ``FAILED`` / ``CANCELLED`` manifest, or a manifest whose hashes
+  no longer match ``project.json`` is rejected with ``ManifestIncompleteError``;
+* a completed multi-mesh run becomes ``viz/viz_bundle.json`` plus little-endian
+  ``<f4`` vertex/field buffers, ``<u4`` index buffers, named mesh layers
+  (``whole_domain`` / ``submesh_<Region>`` / ``surface_<Interface>``) and at
+  least two static PNG snapshots;
+* a sweep run additionally surfaces ``sweep_table``, ``sensitivities`` and
+  ``pareto_frontier`` tables and packages the fields of its best completed point;
+* the detached viewer daemon binds to loopback only, falls back to an ephemeral
+  port when the preferred port is busy, is reused (same PID/port) on the next
+  call, and serves health/bundle/files/refresh over HTTP until it is stopped;
+* ``export_standalone_html`` produces a single genuinely self-contained file
+  whose size strictly respects ``max_size_mb`` by downsampling frames and
+  quantizing buffers, and whose embedded payload round-trips back to a bundle.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+
+from physim_mcp.runtime.supervisor import (
+    ProcessRecord,
+    is_process_alive,
+    read_process_stat,
+)
+from physim_mcp.viz.bundler import (
+    ManifestIncompleteError,
+    build_viz_bundle,
+    bundle_payload,
+)
+from physim_mcp.viz.daemon import ensure_viewer_daemon, stop_viewer_daemon
+from physim_mcp.viz.export_html import export_standalone_html
+
+SPEC_HASH = "spec-0d3adbeef"
+MESH_HASH = "mesh-c0ffee42"
+PROJECT_ID = "sensor-proj"
+RUN_OK = "run_ok"
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: on-disk artifacts shaped exactly like Task 7 / Task 8 output
+# ---------------------------------------------------------------------------
+def _write_npz(path: Path, **arrays: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        np.savez(handle, **arrays)
+
+
+def _write_fields(
+    run_dir: Path,
+    *,
+    meshes: list[dict],
+    scalars: dict[str, list[float]] | None = None,
+    times: list[float] | None = None,
+    scalar_times: list[float] | None = None,
+) -> Path:
+    """Write ``fields/fields_manifest.json`` + ``fields/<mesh>.npz``.
+
+    Each mesh dict carries ``mesh_key``, ``kind``, ``region``, ``points``,
+    ``cells``, ``cell_tags`` and ``fields`` (name -> ``(frames, n_vertices)``).
+    """
+    fields_dir = run_dir / "fields"
+    fields_dir.mkdir(parents=True, exist_ok=True)
+    frame_times = list(times or [0.0])
+    manifest: dict = {
+        "schema_version": 1,
+        "run_id": run_dir.name,
+        "mode": "steady" if len(frame_times) == 1 else "transient",
+        "times": frame_times,
+        "meshes": [],
+        "scalar_fields": {},
+    }
+    for mesh in meshes:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", mesh["mesh_key"])
+        npz_path = fields_dir / f"{safe}.npz"
+        arrays: dict[str, np.ndarray] = {
+            "points": np.asarray(mesh["points"], dtype=float),
+            "cells": np.asarray(mesh["cells"], dtype=np.int32),
+            "cell_tags": np.asarray(
+                mesh.get("cell_tags", np.zeros(len(mesh["cells"]), dtype=np.int32)),
+                dtype=np.int32,
+            ),
+            "times": np.asarray(frame_times, dtype=float),
+        }
+        for name, frames in mesh["fields"].items():
+            arrays[f"values__{name}"] = np.asarray(frames, dtype=float)
+        _write_npz(npz_path, **arrays)
+        manifest["meshes"].append(
+            {
+                "mesh_key": mesh["mesh_key"],
+                "kind": mesh.get("kind", "parent"),
+                "region": mesh.get("region"),
+                "domains": list(mesh.get("domains", [])),
+                "dimension": int(mesh.get("dimension", np.asarray(mesh["points"]).shape[1])),
+                "npz": str(npz_path.relative_to(run_dir)),
+                "n_vertices": int(np.asarray(mesh["points"]).shape[0]),
+                "n_cells": int(np.asarray(mesh["cells"]).shape[0]),
+                "cell_type": mesh.get("cell_type", "triangle"),
+                "fields": [
+                    {
+                        "name": name,
+                        "units": mesh.get("units", {}).get(name, ""),
+                        "frames": int(np.asarray(frames).shape[0]),
+                        "components": 1,
+                    }
+                    for name, frames in mesh["fields"].items()
+                ],
+            }
+        )
+    if scalars:
+        scalar_path = fields_dir / "scalars.npz"
+        _write_npz(
+            scalar_path,
+            times=np.asarray(scalar_times or frame_times, dtype=float),
+            **{
+                f"values__{name}": np.asarray(values, dtype=float)
+                for name, values in scalars.items()
+            },
+        )
+        for name, values in scalars.items():
+            manifest["scalar_fields"][name] = {
+                "npz": str(scalar_path.relative_to(run_dir)),
+                "final": float(values[-1]),
+                "initial": float(values[0]),
+                "frames": len(values),
+                "units": "",
+            }
+    manifest_path = fields_dir / "fields_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest_path
+
+
+def _grid_2d(nx: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """A small triangulated unit square in 2D (``(n, 2)`` points)."""
+    xs = np.linspace(0.0, 1.0e-3, nx)
+    ys = np.linspace(0.0, 4.0e-4, nx)
+    points = np.array([[x, y] for y in ys for x in xs])
+    cells: list[list[int]] = []
+    for row in range(nx - 1):
+        for col in range(nx - 1):
+            lower = row * nx + col
+            upper = (row + 1) * nx + col
+            cells.append([lower, lower + 1, upper + 1])
+            cells.append([lower, upper + 1, upper])
+    return points, np.asarray(cells, dtype=np.int32)
+
+
+def _transient_frames(n_vertices: int, frames: int = 6) -> np.ndarray:
+    base = np.linspace(0.0, 1.0, n_vertices)
+    return np.array(
+        [base * (0.25 + 0.75 * frame / max(frames - 1, 1)) for frame in range(frames)]
+    )
+
+
+def _write_manifest(
+    run_dir: Path,
+    *,
+    status: str = "COMPLETED",
+    spec_hash: str = SPEC_HASH,
+    mesh_hash: str = MESH_HASH,
+    mode: str = "steady",
+    extra: dict | None = None,
+    run_id: str | None = None,
+) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict = {
+        "schema_version": 1,
+        "run_id": run_id or run_dir.name,
+        "project_id": PROJECT_ID,
+        "adapter": "fenicsx_sensor",
+        "status": status,
+        "mode": mode,
+        "revision": 2,
+        "created_at": "2026-12-06T00:00:00+00:00",
+        "updated_at": "2026-12-06T00:05:00+00:00",
+        "finished_at": "2026-12-06T00:05:00+00:00",
+        "run_dir": str(run_dir),
+        "spec_hash": spec_hash,
+        "weak_form_hash": "weak-abc",
+        "geometry_hash": "geom-abc",
+        "mesh_hash": mesh_hash,
+        "kpis": {"S_inf": 0.87, "t_90": 2.5},
+        "metrics": {"steps": 6.0, "dt": 1.0e-3},
+        "diagnostics": {
+            "converged": True,
+            "mesh_quality": {"min_quality": 0.71, "mean_quality": 0.88},
+        },
+        "conservation_errors": {"c_A": 2.5e-9, "thermal": 1.0e-10},
+        "bounds_violations": {},
+        "completed_points": 1,
+        "total_points": 1,
+        "progress": 1.0,
+        "converged": status == "COMPLETED",
+    }
+    if extra:
+        payload.update(extra)
+    path = run_dir / "manifest.json"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_project(
+    project_dir: Path,
+    *,
+    spec_hash: str = SPEC_HASH,
+    mesh_hash: str = MESH_HASH,
+    last_run_id: str = RUN_OK,
+    symbolic: dict | None = None,
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "project_id": PROJECT_ID,
+        "name": "Catalytic Gas Sensor",
+        "domain": "sensor_rd",
+        "dimension": 2,
+        "coordinate_system": "cartesian",
+        "stage": "solved",
+        "revision": 7,
+        "schema_version": 1,
+        "spec": {"name": "Catalytic Gas Sensor", "dimension": 2},
+        "spec_hash": spec_hash,
+        "weak_form_hash": "weak-abc",
+        "geometry_hash": "geom-abc",
+        "mesh_hash": mesh_hash,
+        "last_run_id": last_run_id,
+        "run_ids": [last_run_id],
+        "updated_at": "2026-12-06T00:05:00+00:00",
+        "symbolic": symbolic
+        or {
+            "spec_hash": spec_hash,
+            "weak_form_hash": "weak-abc",
+            "equations": {
+                "bulk": r"\frac{\partial c_A}{\partial t} = \nabla\cdot(D_A\nabla c_A)",
+                "surface": r"\Gamma_{max}\frac{d\theta}{dt} = k_{ads}c_A(1-\theta)-k_{des}\theta",
+            },
+            "dimensionless_numbers": {"Da": 0.42, "Pe": 12.5},
+            "timescales": {"diffusion_s": 1.0e-3},
+        },
+    }
+    path = project_dir / "project.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _complete_meshes() -> list[dict]:
+    points, cells = _grid_2d()
+    film_points = points[:4]
+    film_cells = np.array([[0, 1, 3], [0, 3, 2]], dtype=np.int32)
+    line_points = np.array([[0.0, 0.0], [5.0e-4, 0.0], [1.0e-3, 0.0]])
+    line_cells = np.array([[0, 1], [1, 2]], dtype=np.int32)
+    return [
+        {
+            "mesh_key": "parent",
+            "kind": "parent",
+            "region": None,
+            "points": points,
+            "cells": cells,
+            "cell_tags": np.array([1, 1, 2, 2, 1, 1, 2, 2], dtype=np.int32),
+            "fields": {"c_A": _transient_frames(len(points))},
+            "units": {"c_A": "mol/m^3"},
+        },
+        {
+            "mesh_key": "region[SensingFilm]",
+            "kind": "region",
+            "region": "SensingFilm",
+            "domains": ["SensingFilm"],
+            "points": film_points,
+            "cells": film_cells,
+            "cell_tags": np.ones(len(film_cells), dtype=np.int32),
+            "fields": {"c_A": _transient_frames(len(film_points))},
+            "units": {"c_A": "mol/m^3"},
+        },
+        {
+            "mesh_key": "interface[CatalyticInterface]",
+            "kind": "surface",
+            "region": "CatalyticInterface",
+            "points": line_points,
+            "cells": line_cells,
+            "cell_tags": np.array([3, 3], dtype=np.int32),
+            "fields": {"theta": _transient_frames(len(line_points))},
+            "units": {"theta": "1"},
+            "cell_type": "line",
+        },
+    ]
+
+
+def _write_complete_project(root: Path) -> Path:
+    project_dir = root / PROJECT_ID
+    _write_project(project_dir)
+    run_dir = project_dir / "runs" / RUN_OK
+    _write_fields(
+        run_dir,
+        meshes=_complete_meshes(),
+        scalars={"S_inf": [0.1, 0.35, 0.6, 0.72, 0.81, 0.87], "t_90": [9.0] * 6},
+        times=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+    )
+    _write_manifest(run_dir, mode="transient")
+
+    # 1D run (line cells) and a 3D tetrahedral run exercise the 3D vertex
+    # expansion and the surface-triangle extraction of the index buffers.
+    run_1d = project_dir / "runs" / "run_1d"
+    _write_fields(
+        run_1d,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": np.array([[0.0], [2.5e-4], [5.0e-4], [7.5e-4], [1.0e-3]]),
+                "cells": np.array([[0, 1], [1, 2], [2, 3], [3, 4]], dtype=np.int32),
+                "cell_tags": np.ones(4, dtype=np.int32),
+                "fields": {"c_A": _transient_frames(5, frames=4)},
+            }
+        ],
+        scalars={"S_inf": [0.2, 0.5, 0.7, 0.9]},
+        times=[0.0, 0.1, 0.2, 0.3],
+    )
+    _write_manifest(run_1d, mode="transient")
+
+    run_3d = project_dir / "runs" / "run_3d"
+    tet_points = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0e-3, 0.0, 0.0],
+            [0.0, 1.0e-3, 0.0],
+            [0.0, 0.0, 1.0e-3],
+        ]
+    )
+    _write_fields(
+        run_3d,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": tet_points,
+                "cells": np.array([[0, 1, 2, 3]], dtype=np.int32),
+                "cell_tags": np.array([1], dtype=np.int32),
+                "fields": {"T": _transient_frames(4, frames=3)},
+            }
+        ],
+        times=[0.0, 0.5, 1.0],
+    )
+    _write_manifest(run_3d, mode="transient")
+    return project_dir
+
+
+def _write_sweep_run(project_dir: Path, run_id: str = "run_sweep") -> Path:
+    run_dir = project_dir / "runs" / run_id
+    best_points, best_cells = _grid_2d(2)
+    point_dir = run_dir / "points" / "point_000"
+    _write_fields(
+        point_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": best_points,
+                "cells": best_cells,
+                "fields": {"c_A": _transient_frames(len(best_points), frames=3)},
+            },
+            {
+                "mesh_key": "interface[CatalyticInterface]",
+                "kind": "surface",
+                "region": "CatalyticInterface",
+                "points": np.array([[0.0, 0.0], [1.0e-3, 0.0]]),
+                "cells": np.array([[0, 1]], dtype=np.int32),
+                "fields": {"theta": _transient_frames(2, frames=3)},
+                "cell_type": "line",
+            },
+        ],
+        scalars={"S_inf": [0.2, 0.4, 0.55]},
+        times=[0.0, 0.5, 1.0],
+    )
+    _write_manifest(point_dir, mode="transient")
+    rows = [
+        {
+            "index": index,
+            "status": "COMPLETED",
+            "values": {"k_ads": 1.0e-4 * (index + 1), "D_A": 1.0e-9 * (index + 1)},
+            "kpis": {"S_inf": 0.4 + 0.1 * index, "t_90": 4.0 - 0.5 * index},
+            "run_dir": str(run_dir / "points" / f"point_{index:03d}"),
+        }
+        for index in range(3)
+    ]
+    metrics = {
+        "run_id": run_id,
+        "project_id": PROJECT_ID,
+        "status": "COMPLETED",
+        "kpis": {"mean_S_inf": 0.55},
+        "metrics": {"completed_points": 3.0, "total_points": 3.0},
+        "sweep_table": rows,
+        "sensitivities": {
+            "S_inf": {
+                "k_ads": {"derivative": 1.25e3, "method": "linear_regression", "r2": 0.99},
+                "D_A": {"derivative": -2.0e7, "method": "linear_regression", "r2": 0.97},
+            },
+            "t_90": {
+                "k_ads": {"derivative": -4.0e2, "method": "linear_regression", "r2": 0.95},
+                "D_A": {"derivative": 1.0e6, "method": "linear_regression", "r2": 0.93},
+            },
+        },
+        "sensitivity_ranking": {
+            "S_inf": [
+                {"parameter": "k_ads", "score": 0.95, "rank": 1},
+                {"parameter": "D_A", "score": 0.41, "rank": 2},
+            ]
+        },
+        "pareto_frontier": [
+            {"index": 0, "values": {"k_ads": 1.0e-4, "D_A": 1.0e-9}, "kpis": {"S_inf": 0.4, "t_90": 4.0}},
+            {"index": 2, "values": {"k_ads": 3.0e-4, "D_A": 3.0e-9}, "kpis": {"S_inf": 0.6, "t_90": 3.0}},
+        ],
+        "pareto_objectives": ["max:S_inf", "min:t_90"],
+    }
+    (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
+    _write_manifest(
+        run_dir,
+        mode="sweep",
+        extra={
+            "completed_points": 3,
+            "total_points": 3,
+            "sweep_table": rows,
+            "sensitivities": metrics["sensitivities"],
+            "sensitivity_ranking": metrics["sensitivity_ranking"],
+            "pareto_frontier": metrics["pareto_frontier"],
+            "pareto_objectives": metrics["pareto_objectives"],
+        },
+    )
+    return run_dir
+
+
+@pytest.fixture(scope="module")
+def project_root(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("task9-viz")
+    project_dir = _write_complete_project(root)
+    _write_sweep_run(project_dir)
+    return root
+
+
+@pytest.fixture(scope="module")
+def project_dir(project_root: Path) -> Path:
+    return project_root / PROJECT_ID
+
+
+# ---------------------------------------------------------------------------
+# 1. Manifest gating: incomplete / corrupt / stale runs are never visualized
+# ---------------------------------------------------------------------------
+def test_build_viz_bundle_rejects_missing_corrupt_and_stale_manifests(
+    project_dir: Path, tmp_path: Path
+):
+    # Missing manifest entirely.
+    with pytest.raises(ManifestIncompleteError, match="manifest"):
+        build_viz_bundle(project_dir, "run_does_not_exist")
+
+    # Corrupt (non-JSON) manifest.
+    corrupt = project_dir / "runs" / "run_corrupt"
+    corrupt.mkdir(parents=True, exist_ok=True)
+    (corrupt / "manifest.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ManifestIncompleteError):
+        build_viz_bundle(project_dir, "run_corrupt")
+
+    # Every non-terminal/failed lifecycle state is rejected.
+    for status in ("RUNNING", "FAILED", "CANCELLED", "PENDING"):
+        run_dir = project_dir / "runs" / f"run_{status.lower()}"
+        _write_manifest(run_dir, status=status)
+        with pytest.raises(ManifestIncompleteError, match=status):
+            build_viz_bundle(project_dir, f"run_{status.lower()}")
+
+    # A completed run whose spec/mesh hashes went stale is rejected too.
+    stale = project_dir / "runs" / "run_stale"
+    _write_fields(stale, meshes=_complete_meshes(), times=[0.0])
+    _write_manifest(stale, spec_hash="spec-outdated")
+    with pytest.raises(ManifestIncompleteError, match="spec"):
+        build_viz_bundle(project_dir, "run_stale")
+
+    stale_mesh = project_dir / "runs" / "run_stale_mesh"
+    _write_fields(stale_mesh, meshes=_complete_meshes(), times=[0.0])
+    _write_manifest(stale_mesh, mesh_hash="mesh-outdated")
+    with pytest.raises(ManifestIncompleteError, match="mesh"):
+        build_viz_bundle(project_dir, "run_stale_mesh")
+
+    # A partial run with matching hashes is still visualizable.
+    partial = project_dir / "runs" / "run_partial"
+    _write_fields(partial, meshes=_complete_meshes(), times=[0.0])
+    _write_manifest(partial, status="PARTIAL")
+    bundle, _ = build_viz_bundle(project_dir, "run_partial")
+    assert bundle.status.value == "PARTIAL"
+
+
+# ---------------------------------------------------------------------------
+# 2. Completed multi-mesh bundle: layers, Float32/Uint32 buffers, snapshots
+# ---------------------------------------------------------------------------
+def test_completed_bundle_has_layers_float32_buffers_and_png_snapshots(project_dir: Path):
+    bundle, pngs = build_viz_bundle(project_dir, RUN_OK)
+
+    assert PROJECT_ID == bundle.project_id
+    assert bundle.run_id == RUN_OK
+    assert bundle.status.value == "COMPLETED"
+    assert set(bundle.meshes) >= {
+        "whole_domain",
+        "submesh_SensingFilm",
+        "surface_CatalyticInterface",
+    }
+    # Raw solver keys stay available as hidden aliases for older consumers.
+    assert bundle.meshes["whole_domain"].metadata.get("alias_of") is None
+    assert bundle.meshes["parent"].metadata.get("alias_of") == "whole_domain"
+    assert bundle.meshes["parent"].metadata.get("hidden") is True
+
+    whole = bundle.meshes["whole_domain"]
+    assert whole.vertices is not None and whole.indices is not None
+    vertices = np.fromfile(whole.vertices, dtype="<f4")
+    assert vertices.size == whole.n_vertices * 3
+    # 2D solver coordinates were expanded to 3D (z == 0) for Three.js.
+    assert np.allclose(vertices.reshape(-1, 3)[:, 2], 0.0)
+    indices = np.fromfile(whole.indices, dtype="<u4")
+    assert indices.size == whole.n_cells * 3
+    assert int(indices.max()) < whole.n_vertices
+
+    surface_mesh = bundle.meshes["surface_CatalyticInterface"]
+    surface_indices = np.fromfile(surface_mesh.indices, dtype="<u4")
+    assert surface_indices.size == surface_mesh.n_cells * 2  # lines, not triangles
+    assert surface_mesh.cell_type == "line"
+
+    fields = {(field.mesh_id, field.name): field for field in bundle.fields}
+    assert ("whole_domain", "c_A") in fields
+    assert ("submesh_SensingFilm", "c_A") in fields
+    assert ("surface_CatalyticInterface", "theta") in fields
+    surface_field = fields[("surface_CatalyticInterface", "theta")]
+    assert surface_field.frames == 6
+    assert surface_field.times == pytest.approx([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    buffer = np.fromfile(surface_field.data, dtype="<f4")
+    assert buffer.size == 6 * surface_mesh.n_vertices
+    assert surface_field.value_range is not None
+    assert surface_field.value_range[0] <= surface_field.value_range[1]
+    assert surface_field.units == "1"
+
+    # Scalar observables become 1-D series, equations/diagnostics are carried.
+    series = {item.name: item for item in bundle.series}
+    assert {"S_inf", "t_90"} <= set(series)
+    assert series["S_inf"].x == pytest.approx([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    assert bundle.equations["dimensionless_numbers"]["Da"] == pytest.approx(0.42)
+    assert "surface" in bundle.equations["latex"]
+    assert bundle.hashes["spec_hash"] == SPEC_HASH
+    assert bundle.hashes["mesh_hash"] == MESH_HASH
+    assert bundle.diagnostics["converged"] is True
+    downloads = {item["kind"] for item in bundle.diagnostics["downloads"]}
+    assert "csv" in downloads
+
+    # viz/viz_bundle.json is persisted next to the buffers.
+    bundle_path = project_dir / "viz" / "viz_bundle.json"
+    assert bundle_path.is_file()
+    persisted = json.loads(bundle_path.read_text(encoding="utf-8"))
+    assert persisted["run_id"] == RUN_OK
+    assert "whole_domain" in persisted["meshes"]
+
+    # At least two non-empty PNG snapshots were rendered.
+    assert len(pngs) >= 2
+    for png in pngs:
+        assert png.exists() and png.stat().st_size > 1024
+        assert png.read_bytes()[:8] == PNG_MAGIC
+    names = {png.name for png in pngs}
+    assert {"snapshot_field.png", "snapshot_curves.png"} <= names
+
+    # The HTTP/export payload exposes project-relative paths only.
+    payload = bundle_payload(bundle, project_dir)
+    assert payload["meshes"]["whole_domain"]["vertices"] == "viz/vertices_whole_domain.bin"
+    assert payload["meshes"]["whole_domain"]["indices"] == "viz/indices_whole_domain.bin"
+    assert not payload["meshes"]["whole_domain"]["vertices"].startswith("/")
+    field_payload = next(
+        item
+        for item in payload["fields"]
+        if item["mesh_id"] == "surface_CatalyticInterface" and item["name"] == "theta"
+    )
+    assert field_payload["data"] == "viz/field_surface_CatalyticInterface_theta.bin"
+
+
+def test_one_and_three_dimensional_buffers_are_expanded(project_dir: Path):
+    bundle_1d, _ = build_viz_bundle(project_dir, "run_1d")
+    parent_1d = bundle_1d.meshes["whole_domain"]
+    points_1d = np.fromfile(parent_1d.vertices, dtype="<f4").reshape(-1, 3)
+    assert points_1d.shape == (5, 3)
+    assert np.allclose(points_1d[:, 1:], 0.0)
+    indices_1d = np.fromfile(parent_1d.indices, dtype="<u4")
+    assert indices_1d.size == 4 * 2
+    assert parent_1d.cell_type == "line"
+
+    bundle_3d, _ = build_viz_bundle(project_dir, "run_3d")
+    parent_3d = bundle_3d.meshes["whole_domain"]
+    points_3d = np.fromfile(parent_3d.vertices, dtype="<f4").reshape(-1, 3)
+    assert points_3d.shape == (4, 3)
+    assert np.allclose(points_3d[:, 2].max(), 1.0e-3)
+    # A single tetrahedron is rendered as its four exterior triangles.
+    indices_3d = np.fromfile(parent_3d.indices, dtype="<u4")
+    assert indices_3d.size == 4 * 3
+    assert parent_3d.cell_type == "triangle"
+    fields_3d = {(f.mesh_id, f.name) for f in bundle_3d.fields}
+    assert ("whole_domain", "T") in fields_3d
+
+
+# ---------------------------------------------------------------------------
+# 3. Sweep runs publish tables + Pareto frontier and use the best point fields
+# ---------------------------------------------------------------------------
+def test_sweep_bundle_publishes_tables_and_point_fields(project_dir: Path):
+    bundle, pngs = build_viz_bundle(project_dir, "run_sweep")
+    assert bundle.status.value == "COMPLETED"
+    assert bundle.meshes, "sweep fields must be packaged from a completed point"
+    assert any(field.name == "theta" for field in bundle.fields)
+
+    tables = {table.name: table for table in bundle.tables}
+    assert {"sweep_table", "sensitivities", "pareto_frontier"} <= set(tables)
+    sweep_table = tables["sweep_table"]
+    assert set(sweep_table.columns) >= {"index", "status", "k_ads", "D_A", "S_inf", "t_90"}
+    assert len(sweep_table.rows) == 3
+    sensitivities = tables["sensitivities"]
+    assert set(sensitivities.columns) >= {"kpi", "parameter", "derivative", "method"}
+    assert len(sensitivities.rows) == 4
+    pareto = tables["pareto_frontier"]
+    assert set(pareto.columns) >= {"index", "S_inf", "t_90"}
+    assert len(pareto.rows) == 2
+
+    # Sweep KPIs also feed the summary-curve series and the CSV download.
+    series_names = {item.name for item in bundle.series}
+    assert any("S_inf" in name for name in series_names)
+    csv_path = project_dir / "viz" / "sweep_table.csv"
+    assert csv_path.is_file()
+    header = csv_path.read_text(encoding="utf-8").splitlines()[0]
+    assert "S_inf" in header and "k_ads" in header
+    assert any(png.name == "snapshot_curves.png" for png in pngs)
+    assert bundle.diagnostics["sweep"]["pareto_objectives"] == ["max:S_inf", "min:t_90"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Detached viewer daemon: loopback, port fallback, reuse and HTTP surface
+# ---------------------------------------------------------------------------
+def _assert_loopback_only(port: int) -> None:
+    """The daemon must accept loopback connections (and advertise loopback)."""
+    with httpx.Client(timeout=5.0) as client:
+        response = client.get(f"http://127.0.0.1:{port}/health")
+        assert response.status_code == 200
+
+
+def test_viewer_daemon_port_collision_reuse_health_and_api(project_root: Path):
+    workspace_root = project_root
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    busy_port = sock.getsockname()[1]
+    sock.listen(1)
+    info1: dict | None = None
+    try:
+        info1 = ensure_viewer_daemon(workspace_root, preferred_port=busy_port)
+        assert info1["port"] != busy_port
+        assert info1["url"] == f"http://127.0.0.1:{info1['port']}"
+        assert info1["pid"] > 0
+        assert info1["host"] == "127.0.0.1"
+
+        health = httpx.get(f"http://127.0.0.1:{info1['port']}/health", timeout=5.0)
+        assert health.status_code == 200
+        body = health.json()
+        assert body["status"] == "ok"
+        assert body["magic"] == "physim-viz-viewer"
+        assert body["pid"] == info1["pid"]
+        assert body["port"] == info1["port"]
+        assert body["token"] == info1["token"]
+
+        viewer_record = json.loads(
+            (workspace_root / ".runtime" / "viewer.json").read_text(encoding="utf-8")
+        )
+        assert viewer_record["host"] == "127.0.0.1"
+        assert viewer_record["pid"] == info1["pid"]
+        record = ProcessRecord.from_dict(viewer_record["process"])
+        assert is_process_alive(record) is True
+        stat = read_process_stat(record.pid)
+        assert stat is not None and stat[1] == record.start_ticks
+
+        # Second call reuses the very same process instead of restarting it.
+        info2 = ensure_viewer_daemon(workspace_root, preferred_port=busy_port)
+        assert info2["pid"] == info1["pid"]
+        assert info2["port"] == info1["port"]
+        assert info2["url"] == info1["url"]
+
+        # Refresh is a POST endpoint that rebuilds the bundle without a restart.
+        refreshed = ensure_viewer_daemon(
+            workspace_root,
+            preferred_port=busy_port,
+            project_id=PROJECT_ID,
+            run_id=RUN_OK,
+        )
+        assert refreshed["pid"] == info1["pid"]
+        assert refreshed["project_url"].endswith(f"/?project={PROJECT_ID}&run={RUN_OK}")
+        revision = refreshed["revision"]
+        assert revision >= 1
+
+        base = info1["url"]
+        with httpx.Client(timeout=30.0) as client:
+            projects = client.get(f"{base}/api/projects")
+            assert projects.status_code == 200
+            listing = projects.json()["projects"]
+            assert any(item["project_id"] == PROJECT_ID for item in listing)
+            project_row = next(item for item in listing if item["project_id"] == PROJECT_ID)
+            assert RUN_OK in project_row["runs"]
+
+            bundle_response = client.get(
+                f"{base}/api/projects/{PROJECT_ID}/bundle", params={"run_id": RUN_OK}
+            )
+            assert bundle_response.status_code == 200
+            payload = bundle_response.json()
+            assert payload["revision"] >= 1
+            assert payload["bundle"]["run_id"] == RUN_OK
+            assert "whole_domain" in payload["bundle"]["meshes"]
+
+            vertex_path = payload["bundle"]["meshes"]["whole_domain"]["vertices"]
+            assert vertex_path == "viz/vertices_whole_domain.bin"
+            served = client.get(f"{base}/api/projects/{PROJECT_ID}/files/{vertex_path}")
+            assert served.status_code == 200
+            assert served.headers["content-type"] in {
+                "application/octet-stream",
+                "application/octet-stream; charset=utf-8",
+            }
+            assert len(served.content) % 4 == 0
+            assert len(served.content) == 9 * 3 * 4
+
+            # Path traversal and missing files are refused.
+            assert (
+                client.get(
+                    f"{base}/api/projects/{PROJECT_ID}/files/../../etc/passwd"
+                ).status_code
+                in {404, 400}
+            )
+            assert (
+                client.get(f"{base}/api/projects/{PROJECT_ID}/files/viz/nope.bin").status_code
+                == 404
+            )
+
+            # The SPA shell and its hashed assets are served for the browser.
+            index = client.get(f"{base}/")
+            assert index.status_code == 200
+            assert "text/html" in index.headers["content-type"]
+            assert "physim" in index.text.lower()
+            script_url = re.search(r'<script[^>]*src="([^"]+)"', index.text).group(1)
+            assert script_url.startswith("/assets/")
+            script = client.get(f"{base}{script_url}")
+            assert script.status_code == 200
+            assert "javascript" in script.headers["content-type"]
+            assert len(script.content) > 100_000
+            assert "PHYSIM_EMBEDDED_BUNDLE" in script.text
+
+            # A project-scoped refresh rebuilds from disk and bumps the revision.
+            scoped = client.post(
+                f"{base}/api/projects/{PROJECT_ID}/refresh",
+                json={"run_id": RUN_OK},
+            )
+            assert scoped.status_code == 200
+            assert scoped.json()["revision"] >= revision
+
+            export = client.post(
+                f"{base}/api/projects/{PROJECT_ID}/export-html",
+                json={"run_id": RUN_OK, "max_size_mb": 2.0},
+            )
+            assert export.status_code == 200
+            report = export.json()
+            assert Path(report["html_path"]).is_file()
+            assert report["size_bytes"] <= int(2.0 * 1024 * 1024)
+    finally:
+        stopped = stop_viewer_daemon(workspace_root)
+        sock.close()
+        assert stopped is True
+        # No process, port or record survives the stop.
+        assert info1 is not None
+        assert not (workspace_root / ".runtime" / "viewer.json").exists()
+        with socket.socket() as probe:
+            probe.settimeout(1.0)
+            assert probe.connect_ex(("127.0.0.1", info1["port"])) != 0
+
+
+def test_viewer_daemon_prefers_requested_port_and_rejects_forged_records(tmp_path: Path):
+    root = tmp_path / "workspace"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        preferred = probe.getsockname()[1]
+    info: dict | None = None
+    try:
+        info = ensure_viewer_daemon(root, preferred_port=preferred)
+        assert info["port"] == preferred, "a free preferred port must be used verbatim"
+
+        # A forged/stale record (correct magic, live PID, unreachable port) must
+        # never be reused: the daemon is respawned instead.
+        stop_viewer_daemon(root)
+        runtime = root / ".runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        forged = {
+            "schema_version": 1,
+            "magic": "physim-viz-viewer",
+            "host": "127.0.0.1",
+            "port": 9,
+            "token": "forged",
+            "pid": os.getpid(),
+            "process": ProcessRecord.from_pid(os.getpid()).as_dict(),
+        }
+        (runtime / "viewer.json").write_text(json.dumps(forged), encoding="utf-8")
+        replaced = ensure_viewer_daemon(root, preferred_port=0)
+        try:
+            assert replaced["pid"] != os.getpid()
+            assert replaced["port"] != 9
+            assert _health_ok_for(replaced)
+        finally:
+            stop_viewer_daemon(root)
+    finally:
+        stop_viewer_daemon(root)
+
+
+def _health_ok_for(info: dict) -> bool:
+    response = httpx.get(
+        f"http://127.0.0.1:{info['port']}/health", timeout=5.0
+    )
+    return response.status_code == 200 and response.json()["token"] == info["token"]
+
+
+def test_daemon_cli_refuses_non_loopback_binding(tmp_path: Path):
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "physim_mcp.viz.daemon",
+            "--workspace-root",
+            str(tmp_path),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "18420",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 2
+    assert "loopback" in (completed.stderr + completed.stdout).lower()
+
+
+def test_stop_viewer_daemon_is_idempotent(tmp_path: Path):
+    assert stop_viewer_daemon(tmp_path) is False
+    (tmp_path / ".runtime").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".runtime" / "viewer.json").write_text(
+        json.dumps({"pid": 0, "host": "127.0.0.1", "port": 1, "process": {}}),
+        encoding="utf-8",
+    )
+    assert stop_viewer_daemon(tmp_path) is False
+    assert not (tmp_path / ".runtime" / "viewer.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. Offline standalone HTML export with a strict size budget
+# ---------------------------------------------------------------------------
+def _extract_payload(html: str, element_id: str) -> bytes:
+    match = re.search(
+        rf'<script id="{re.escape(element_id)}"[^>]*>(.*?)</script>',
+        html,
+        re.DOTALL,
+    )
+    assert match is not None, f"missing embedded payload {element_id}"
+    return gzip.decompress(base64.b64decode(match.group(1).strip()))
+
+
+def test_standalone_html_export_is_self_contained_and_downsampled(project_dir: Path):
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=0.5)
+    html_path = project_dir / "viz" / "report.html"
+    assert html_path.is_file()
+    size = html_path.stat().st_size
+    assert size <= int(0.5 * 1024 * 1024), f"export is {size} bytes"
+    assert result["html_path"] == str(html_path)
+    assert result["size_bytes"] == size
+    assert result["original_frames"] >= 1
+    assert result["downsampled_frames"] <= result["original_frames"]
+    assert result["downsampled_frames"] >= 2
+
+    html = html_path.read_text(encoding="utf-8")
+    assert "PHYSIM_EMBEDDED_BUNDLE" in html
+    # No network dependency whatsoever: no absolute asset or http references.
+    assert 'src="/assets' not in html
+    assert 'href="/assets' not in html
+    assert "http://127.0.0.1" not in html
+    assert "cdn." not in html
+    assert "<script" in html
+
+    payload = json.loads(_extract_payload(html, "physim-bundle-payload"))
+    bundle = payload["bundle"]
+    assert bundle["run_id"] == RUN_OK
+    assert "whole_domain" in bundle["meshes"]
+    resources = payload["resources"]
+    stored = resources["viz/vertices_whole_domain.bin"]
+    assert "base64" in stored
+    vertices = np.frombuffer(base64.b64decode(stored["base64"]), dtype="<f4")
+    assert vertices.size == 9 * 3
+
+    # Frames were recorded per field so the embedded viewer scrubs correctly.
+    csv = payload["resources"].get("viz/observables.csv")
+    assert csv is not None
+    assert csv["mime"].startswith("text/csv")
+    assert base64.b64decode(csv["base64"]).decode("utf-8").startswith("time,")
+
+    theta = payload["field_frames"]["surface_CatalyticInterface:theta"]
+    assert theta["frame_indices"][0] == 0
+    assert theta["frame_indices"][-1] == 5
+    assert len(theta["frame_indices"]) == result["downsampled_frames"]
+    theta_data = resources["viz/field_surface_CatalyticInterface_theta.bin"]
+    assert theta_data["encoding"] in {"f4", "u16"}
+    if theta_data["encoding"] == "u16":
+        assert theta_data["value_range"] is not None
+
+    # The app payload decompresses to valid, non-empty JavaScript.
+    app_js = _extract_payload(html, "physim-app-payload").decode("utf-8")
+    assert len(app_js) > 50_000
+    assert "PHYSIM_EMBEDDED_BUNDLE" in app_js
+
+
+def test_export_with_generous_budget_keeps_every_frame(project_dir: Path):
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=25.0)
+    assert result["downsampled_frames"] == result["original_frames"]
+    html = (project_dir / "viz" / "report.html").read_text(encoding="utf-8")
+    payload = json.loads(_extract_payload(html, "physim-bundle-payload"))
+    theta = payload["field_frames"]["surface_CatalyticInterface:theta"]
+    assert theta["frame_indices"] == [0, 1, 2, 3, 4, 5]
+    assert payload["resources"]["viz/field_surface_CatalyticInterface_theta.bin"][
+        "encoding"
+    ] == "f4"
+
+    # The export is deterministic and still budget compliant under 25 MB.
+    assert (project_dir / "viz" / "report.html").stat().st_size <= 25 * 1024 * 1024
+
+
+def test_export_defaults_to_last_run_and_validates_budget(project_dir: Path):
+    result = export_standalone_html(project_dir, max_size_mb=5.0)
+    assert result["run_id"] == RUN_OK
+    payload = json.loads(
+        _extract_payload(
+            (project_dir / "viz" / "report.html").read_text(encoding="utf-8"),
+            "physim-bundle-payload",
+        )
+    )
+    assert payload["bundle"]["run_id"] == RUN_OK
+    with pytest.raises(ValueError):
+        export_standalone_html(project_dir, RUN_OK, max_size_mb=0.0)
+    with pytest.raises(ManifestIncompleteError):
+        export_standalone_html(project_dir, "run_missing", max_size_mb=5.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. Downsampling ladder, quantization and committed static assets
+# ---------------------------------------------------------------------------
+def _write_large_transient_run(project_dir: Path, run_id: str = "run_large") -> Path:
+    """80 random frames over 4000 vertices — deliberately budget-hostile."""
+    rng = np.random.default_rng(7)
+    nx = 64
+    xs = np.linspace(0.0, 1.0e-3, nx)
+    ys = np.linspace(0.0, 1.0e-3, nx)
+    points = np.array([[x, y] for y in ys for x in xs])
+    rows = nx - 1
+    cells: list[list[int]] = []
+    for row in range(rows):
+        for column in range(rows):
+            lower = row * nx + column
+            upper = (row + 1) * nx + column
+            cells.append([lower, lower + 1, upper + 1])
+            cells.append([lower, upper + 1, upper])
+    frames = 80
+    values = rng.random((frames, len(points)))
+    run_dir = project_dir / "runs" / run_id
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": np.asarray(cells, dtype=np.int32),
+                "fields": {"c_A": values},
+            }
+        ],
+        times=[float(index) / (frames - 1) for index in range(frames)],
+    )
+    _write_manifest(run_dir, mode="transient")
+    return run_dir
+
+
+def test_export_downsamples_large_transient_bundle(project_dir: Path):
+    _write_large_transient_run(project_dir, "run_large")
+    budget = 0.6
+    result = export_standalone_html(project_dir, "run_large", max_size_mb=budget)
+    assert result["original_frames"] == 80
+    assert result["downsampled_frames"] < result["original_frames"]
+    assert result["downsampled_frames"] >= 2
+    assert result["budget_satisfied"] is True
+    assert result["size_bytes"] <= int(budget * 1024 * 1024)
+
+    payload = json.loads(
+        _extract_payload(
+            (project_dir / "viz" / "report.html").read_text(encoding="utf-8"),
+            "physim-bundle-payload",
+        )
+    )
+    info = payload["field_frames"]["whole_domain:c_A"]
+    assert len(info["frame_indices"]) == result["downsampled_frames"]
+    assert info["frame_indices"][0] == 0
+    assert info["frame_indices"][-1] == 79
+    assert info["times"][0] == pytest.approx(0.0)
+    assert info["times"][-1] == pytest.approx(1.0)
+    if payload["resources"]["viz/field_whole_domain_c_A.bin"]["encoding"] == "u16":
+        assert result["quantized"] is True
+
+
+def test_quantized_uint16_frames_round_trip(project_dir: Path):
+    from physim_mcp.viz import export_html as export_module
+
+    bundle, _ = build_viz_bundle(project_dir, RUN_OK)
+    payload = bundle_payload(bundle, project_dir)
+    plan, _ = export_module._frame_plan(payload, None)
+    data, frames = export_module._build_data_payload(
+        project_dir,
+        payload,
+        frame_plan=plan,
+        quantize=True,
+        include_tags=True,
+        include_fields=True,
+        max_size_mb=1.0,
+        static_size=0,
+    )
+    assert frames == 6
+    field = next(
+        item
+        for item in bundle.fields
+        if item.mesh_id == "surface_CatalyticInterface" and item.name == "theta"
+    )
+    resource = data["resources"]["viz/field_surface_CatalyticInterface_theta.bin"]
+    assert resource["encoding"] == "u16"
+    low, high = resource["value_range"]
+    quantized = np.frombuffer(base64.b64decode(resource["base64"]), dtype="<u2")
+    decoded = low + quantized.astype(np.float64) * ((high - low) / 65535.0)
+    original = np.fromfile(field.data, dtype="<f4").reshape(field.frames, -1)
+    decoded = decoded.reshape(original.shape)
+    tolerance = (high - low) / 65535.0 + 1e-6
+    assert np.max(np.abs(decoded - original)) <= tolerance
+    info = data["field_frames"]["surface_CatalyticInterface:theta"]
+    assert info["encoding"] == "u16"
+    assert info["frame_indices"] == [0, 1, 2, 3, 4, 5]
+
+
+def test_committed_static_viewer_bundle_is_present():
+    from physim_mcp import viz as viz_package
+
+    static_dir = Path(viz_package.__file__).parent / "static"
+    index = static_dir / "index.html"
+    assert index.is_file()
+    html = index.read_text(encoding="utf-8")
+    assert "/assets/" in html
+    scripts = [
+        static_dir / url.lstrip("/")
+        for url in re.findall(r'<script[^>]*src="([^"]+)"', html)
+    ]
+    assert len(scripts) == 1 and scripts[0].is_file()
+    assert scripts[0].stat().st_size > 100_000  # Three.js + KaTeX bundled
+    styles = [
+        static_dir / url.lstrip("/")
+        for url in re.findall(r'<link[^>]*href="([^"]+)"', html)
+    ]
+    assert styles and all(path.is_file() for path in styles)
+    fonts = list((static_dir / "assets").glob("*.woff2"))
+    assert fonts, "KaTeX woff2 fonts must be shipped with the static SPA"
+    for path in scripts + styles:
+        assert "node_modules" not in path.read_text(encoding="utf-8", errors="ignore")
+
+
+def test_export_writes_a_valid_file_even_for_impossible_budget(project_dir: Path):
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=0.1)
+    assert Path(result["html_path"]).is_file()
+    assert result["budget_satisfied"] is False
+    content = Path(result["html_path"]).read_text(encoding="utf-8")
+    assert "PHYSIM_EMBEDDED_BUNDLE" in content
+    payload = json.loads(_extract_payload(content, "physim-bundle-payload"))
+    assert payload["meta"]["data_omitted"] is True
+    assert payload["bundle"]["run_id"] == RUN_OK
