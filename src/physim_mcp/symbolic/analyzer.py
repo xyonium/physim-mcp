@@ -39,9 +39,9 @@ from physim_mcp.schemas.expr import (
     hash_canonical,
 )
 from physim_mcp.schemas.spec import BulkFieldSpec, ProjectSpec, SurfaceFieldSpec, ThermalSpec
-from physim_mcp.symbolic.pint_checker import _si_value, validate_spec
+from physim_mcp.symbolic.pint_checker import PINT, _constant_value, _si_value, validate_spec
 
-__all__ = ["analyze_symbolic"]
+__all__ = ["analyze_symbolic", "expr_to_sympy"]
 
 _TRANSCENDENTAL_FUNCTIONS = {
     "exp": sympy.exp,
@@ -86,7 +86,14 @@ def _symbol_table(spec: ProjectSpec) -> dict[str, sympy.Symbol]:
             names.add(surface_field.gamma_max.name)
     if spec.thermal.enabled:
         names.update({"rho", "cp", "k", "q_ext"})
-    return {name: sympy.Symbol(name) for name in names}
+    table = {name: sympy.Symbol(name) for name in names}
+    # A TraceExpr is a distinct interface-side value, never the bulk field.
+    for bulk_field in spec.bulk_fields:
+        table[f"{bulk_field.name}__plus"] = sympy.Symbol(f"{bulk_field.name}__plus")
+        table[f"{bulk_field.name}__minus"] = sympy.Symbol(f"{bulk_field.name}__minus")
+    # ``BCSpec.field`` accepts both "T" and the "temperature" alias.
+    table.setdefault("temperature", table["T"])
+    return table
 
 
 def _lower(expr: Expr, symbols: dict[str, sympy.Symbol]) -> sympy.Expr:
@@ -103,7 +110,9 @@ def _lower(expr: Expr, symbols: dict[str, sympy.Symbol]) -> sympy.Expr:
             return sympy.E
         return sympy.Symbol(expr.name)
     if isinstance(expr, TraceExpr):
-        return symbols.get(expr.field, sympy.Symbol(expr.field))
+        side = "plus" if expr.side == "+" else "minus"
+        qualified = f"{expr.field}__{side}"
+        return symbols.get(qualified, sympy.Symbol(qualified))
     if isinstance(expr, AddExpr):
         return sympy.Add(*[_lower(arg, symbols) for arg in expr.args])
     if isinstance(expr, MulExpr):
@@ -123,6 +132,16 @@ def _lower(expr: Expr, symbols: dict[str, sympy.Symbol]) -> sympy.Expr:
             return sympy.Symbol(f"{expr.func}_unknown")
         return function(*arguments)
     return sympy.Symbol("unknown")  # pragma: no cover - discriminated union is exhaustive
+
+
+def expr_to_sympy(expr: Expr, spec: ProjectSpec) -> sympy.Expr:
+    """Lower an :class:`Expr` to pure SymPy using the spec's symbol table.
+
+    Side-qualified ``TraceExpr`` nodes lower to distinct ``field__plus`` /
+    ``field__minus`` symbols, so ``trace(c, '+') - trace(c, '-')`` never
+    collapses to zero.  This is the canonical lowering used by the analyzer.
+    """
+    return _lower(expr, _symbol_table(spec))
 
 
 def _evaluate(expression: sympy.Expr, environment: dict[sympy.Symbol, sympy.Expr]) -> float | None:
@@ -161,6 +180,26 @@ def _format_number(value: float) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _operating_value(spec: ProjectSpec, names: list[str]) -> float | None:
+    """First declared operating-point value among ``names``, converted to SI."""
+    operating_point = spec.operating_point
+    for name in names:
+        if name in operating_point.values:
+            unit = operating_point.units.get(name)
+            raw = operating_point.values[name]
+            return _si_value(raw, unit) if unit else float(raw)
+    return None
+
+
+def _split_side_name(name: str) -> tuple[str, list[str]]:
+    """Split ``c_A__plus`` into its base name and the accepted value aliases."""
+    for suffix, marker in (("__plus", "+"), ("__minus", "-")):
+        if name.endswith(suffix):
+            base = name[: -len(suffix)]
+            return base, [name, f"{base}{marker}", f"{base}_{suffix[2:]}"]
+    return name, [name]
+
+
 def _field_operating_value(
     spec: ProjectSpec,
     name: str,
@@ -168,25 +207,56 @@ def _field_operating_value(
     environment: dict[sympy.Symbol, sympy.Expr],
 ) -> float:
     operating_point = spec.operating_point
-    if name in operating_point.values:
-        unit = operating_point.units.get(name)
-        raw = operating_point.values[name]
-        return _si_value(raw, unit) if unit else float(raw)
+    base, aliases = _split_side_name(name)
+    value = _operating_value(spec, aliases)
+    if value is not None:
+        return value
+    if base != name:
+        value = _operating_value(spec, [base])
+        if value is not None:
+            return value
     for bulk_field in spec.bulk_fields:
-        if bulk_field.name == name:
-            value = _evaluate(_lower(bulk_field.initial_value, symbols), environment)
-            if value is not None:
-                return value
+        if bulk_field.name == base:
+            initial = _evaluate(_lower(bulk_field.initial_value, symbols), environment)
+            if initial is not None:
+                return initial
     for surface_field in spec.surface_fields:
-        if surface_field.name == name:
-            value = _evaluate(_lower(surface_field.initial_value, symbols), environment)
-            if value is not None:
-                return value
-    if name in ("T", "temperature"):
+        if surface_field.name == base:
+            initial = _evaluate(_lower(surface_field.initial_value, symbols), environment)
+            if initial is not None:
+                return initial
+    if base in ("T", "temperature"):
         return float(operating_point.temperature)
-    if name in ("t", "time"):
+    if base in ("t", "time"):
         return float(operating_point.time)
     return 0.0
+
+
+def _operating_coordinate(spec: ProjectSpec, axis: str) -> float:
+    operating_point = spec.operating_point
+    raw = operating_point.values.get(axis, 0.0)
+    unit = operating_point.units.get(axis)
+    return _si_value(raw, unit) if unit else float(raw)
+
+
+def _unit_factor(unit_text: str) -> float:
+    factor = _si_value(1.0, unit_text)
+    return factor if math.isfinite(factor) and factor > 0.0 else 1.0
+
+
+def _length_scale_factor(spec: ProjectSpec) -> float:
+    """Multiplier converting ``CharacteristicScales.units`` values to metres."""
+    return _unit_factor(spec.characteristic_scales.units)
+
+
+def _thermal_entries(thermal: ThermalSpec) -> tuple[tuple[str, Expr, str], ...]:
+    """Thermal scalar expressions together with their declared SI units."""
+    return (
+        ("rho", thermal.rho, thermal.rho_unit),
+        ("cp", thermal.cp, thermal.cp_unit),
+        ("k", thermal.k, thermal.k_unit),
+        ("q_ext", thermal.q_ext, "W/m^3"),
+    )
 
 
 def _build_environment(
@@ -205,20 +275,29 @@ def _build_environment(
 
     thermal = spec.thermal
     if thermal.enabled:
-        for name, expression in (
-            ("rho", thermal.rho),
-            ("cp", thermal.cp),
-            ("k", thermal.k),
-            ("q_ext", thermal.q_ext),
-        ):
-            value = _evaluate(_lower(expression, symbols), environment)
-            if value is not None:
-                environment[symbols[name]] = sympy.Float(value)
+        for name, expression, unit_text in _thermal_entries(thermal):
+            namespaced = f"thermal.{name}"
+            if namespaced in si_params:
+                environment[symbols[name]] = sympy.Float(si_params[namespaced])
+            elif name in si_params:
+                environment[symbols[name]] = sympy.Float(si_params[name])
+            else:
+                constant = _constant_value(expression)
+                if constant is not None:
+                    environment[symbols[name]] = sympy.Float(_si_value(constant, unit_text))
+                    continue
+                # Symbolic thermal expression: every substituted symbol is
+                # already in SI, so the evaluated value is SI as well.
+                value = _evaluate(_lower(expression, symbols), environment)
+                if value is not None:
+                    environment[symbols[name]] = sympy.Float(value)
 
     for bulk_field in spec.bulk_fields:
-        environment[symbols[bulk_field.name]] = sympy.Float(
-            _field_operating_value(spec, bulk_field.name, symbols, environment)
-        )
+        for suffix in ("", "__plus", "__minus"):
+            key = f"{bulk_field.name}{suffix}"
+            environment[symbols[key]] = sympy.Float(
+                _field_operating_value(spec, key, symbols, environment)
+            )
     for surface_field in spec.surface_fields:
         environment[symbols[surface_field.name]] = sympy.Float(
             _field_operating_value(spec, surface_field.name, symbols, environment)
@@ -230,7 +309,7 @@ def _build_environment(
         environment[symbols["T"]] = sympy.Float(float(spec.operating_point.temperature))
     environment[symbols["t"]] = sympy.Float(float(spec.operating_point.time))
     for axis in ("x", "y", "z", "r"):
-        environment[symbols[axis]] = sympy.Float(float(spec.operating_point.values.get(axis, 0.0)))
+        environment[symbols[axis]] = sympy.Float(_operating_coordinate(spec, axis))
     return environment
 
 
@@ -256,6 +335,25 @@ def _first_bulk_field(spec: ProjectSpec) -> BulkFieldSpec | None:
     return spec.bulk_fields[0] if spec.bulk_fields else None
 
 
+def _effective_derivative(
+    rate: sympy.Expr,
+    field_name: str,
+    symbols: dict[str, sympy.Symbol],
+) -> sympy.Expr:
+    """Total sensitivity of ``rate`` to a field's bulk and interface-side values.
+
+    A rate law may reference the bulk symbol ``c_i``, an interface trace
+    ``c_i__plus`` / ``c_i__minus``, or a mixture.  Summing the partials makes
+    the reaction timescale and Jacobian independent of which spelling was used.
+    """
+    total = sympy.Integer(0)
+    for suffix in ("", "__plus", "__minus"):
+        symbol = symbols.get(f"{field_name}{suffix}")
+        if symbol is not None:
+            total = total + sympy.diff(rate, symbol)
+    return total
+
+
 def _first_surface_field(spec: ProjectSpec) -> SurfaceFieldSpec | None:
     return spec.surface_fields[0] if spec.surface_fields else None
 
@@ -264,7 +362,7 @@ def _characteristic_length(spec: ProjectSpec) -> float:
     length = spec.characteristic_scales.characteristic_length()
     if length is None or length <= 0.0:
         return _DEFAULT_LENGTH
-    return float(length)
+    return float(length) * _length_scale_factor(spec)
 
 
 def _diffusivity(
@@ -285,15 +383,20 @@ def _thermal_values(
     symbols: dict[str, sympy.Symbol],
     environment: dict[sympy.Symbol, sympy.Expr],
 ) -> dict[str, float]:
-    thermal: ThermalSpec = spec.thermal
+    """Thermal scalars in canonical SI units."""
     values: dict[str, float] = {}
-    for name, expression in (
-        ("rho", thermal.rho),
-        ("cp", thermal.cp),
-        ("k", thermal.k),
-        ("q_ext", thermal.q_ext),
-    ):
-        value = _evaluate(_lower(expression, symbols), environment)
+    for name, expression, unit_text in _thermal_entries(spec.thermal):
+        symbol = symbols.get(name)
+        value: float | None = None
+        if symbol is not None and symbol in environment:
+            value = _evaluate(environment[symbol], {})
+        if value is None:
+            constant = _constant_value(expression)
+            if constant is not None:
+                value = _si_value(constant, unit_text)
+            else:
+                # Symbolic expressions evaluate in the already-SI environment.
+                value = _evaluate(_lower(expression, symbols), environment)
         if value is not None:
             values[name] = value
     return values
@@ -305,12 +408,20 @@ def _boundary_coefficient(
     symbols: dict[str, sympy.Symbol],
     environment: dict[sympy.Symbol, sympy.Expr],
 ) -> float | None:
+    aliases = {"T", "temperature"} if field_name in ("T", "temperature") else {field_name}
     for bc in spec.bcs:
-        if bc.field == field_name and bc.kind == "robin" and bc.htc is not None:
+        if bc.field in aliases and bc.kind == "robin" and bc.htc is not None:
             value = _evaluate(_lower(bc.htc, symbols), environment)
             if value is not None:
                 return abs(value)
     return None
+
+
+def _unit_is_velocity(unit_text: str) -> bool:
+    try:
+        return bool(PINT.Unit(unit_text).is_compatible_with(PINT.Unit("m/s")))
+    except Exception:  # pragma: no cover - invalid units are reported elsewhere
+        return False
 
 
 def _velocity(
@@ -319,18 +430,14 @@ def _velocity(
     symbols: dict[str, sympy.Symbol],
     environment: dict[sympy.Symbol, sympy.Expr],
 ) -> float:
+    parameters_by_name = {parameter.name: parameter for parameter in spec.parameters}
     for name in _VELOCITY_NAMES:
-        if name in si_params:
-            return abs(si_params[name])
-    # Fall back to any parameter declared with a velocity unit.
-    from physim_mcp.symbolic.pint_checker import PINT  # local import keeps the module import-light
-
+        parameter = parameters_by_name.get(name)
+        if parameter is not None and _unit_is_velocity(parameter.unit):
+            return abs(si_params.get(name, parameter.value))
     for parameter in spec.parameters:
-        try:
-            if PINT.Unit(parameter.unit).is_compatible_with(PINT.Unit("m/s")):
-                return abs(si_params.get(parameter.name, parameter.value))
-        except Exception:  # pragma: no cover - invalid units are reported elsewhere
-            continue
+        if parameter.role == "operating" and _unit_is_velocity(parameter.unit):
+            return abs(si_params.get(parameter.name, parameter.value))
     return 0.0
 
 
@@ -391,16 +498,28 @@ def _build_equations(
             f"\\nabla \\cdot \\left({_latex(diffusivity)} \\nabla {_latex(field_symbol)}\\right)"
             f"{_rate_latex(rate)}"
         )
-        derivative = sympy.diff(rate, field_symbol)
+        derivative = _effective_derivative(rate, bulk_field.name, symbols)
         jacobians[f"dR_{bulk_field.name}/d{bulk_field.name}"] = _jacobian_latex(derivative, environment)
 
     for surface_field in spec.surface_fields:
         field_symbol = symbols[surface_field.name]
+        field_latex = _latex(field_symbol)
         rate = _rate_expression(spec, surface_field.name, ("surface_source",), symbols)
-        equations[f"surface_{surface_field.name}"] = (
-            f"\\frac{{\\partial {_latex(field_symbol)}}}{{\\partial t}} = {_latex(rate)}"
-        )
-        derivative = sympy.diff(rate, field_symbol)
+        diffusivity = _lower(surface_field.surface_diffusivity, symbols)
+        diffusivity_value = _evaluate(diffusivity, environment)
+        diffusivity_is_zero = (
+            isinstance(surface_field.surface_diffusivity, ConstExpr)
+            and float(surface_field.surface_diffusivity.value) == 0.0
+        ) or (diffusivity_value is not None and abs(diffusivity_value) < 1e-30)
+        if diffusivity_is_zero:
+            left_hand_side = f"\\frac{{\\partial {field_latex}}}{{\\partial t}}"
+        else:
+            left_hand_side = (
+                f"\\frac{{\\partial {field_latex}}}{{\\partial t}} - "
+                f"\\nabla_\\Gamma \\cdot \\left({_latex(diffusivity)} \\nabla_\\Gamma {field_latex}\\right)"
+            )
+        equations[f"surface_{surface_field.name}"] = f"{left_hand_side} = {_latex(rate)}"
+        derivative = _effective_derivative(rate, surface_field.name, symbols)
         jacobians[f"dS_{surface_field.name}/d{surface_field.name}"] = _jacobian_latex(derivative, environment)
 
     if spec.thermal.enabled:
@@ -435,6 +554,26 @@ def _build_equations(
 # ---------------------------------------------------------------------------
 # Reduction hints
 # ---------------------------------------------------------------------------
+
+
+def _has_external_heat_input(
+    spec: ProjectSpec,
+    symbols: dict[str, sympy.Symbol],
+    environment: dict[sympy.Symbol, sympy.Expr],
+) -> bool:
+    """True when the spec declares a non-zero surface/thermal heat input."""
+    for rate_law in spec.rate_laws:
+        if rate_law.kind != "surface_heat_flux":
+            continue
+        value = _evaluate(_lower(rate_law.expr, symbols), environment)
+        if value is None or abs(value) > 1e-12:
+            return True
+    for bc in spec.bcs:
+        if bc.field in ("T", "temperature") and bc.kind in ("neumann", "nonlinear_flux"):
+            value = _evaluate(_lower(bc.expr, symbols), environment)
+            if value is None or abs(value) > 1e-12:
+                return True
+    return False
 
 
 def _isothermal_reduction(
@@ -472,15 +611,16 @@ def _isothermal_reduction(
     )
     delta_t_ad = heat_of_reaction * abs(reference_concentration) / (density * heat_capacity)
     external_heat = abs(values.get("q_ext", 0.0))
+    surface_heat = _has_external_heat_input(spec, symbols, environment)
 
-    if delta_t_ad >= _ISOTHERMAL_DELTA_T_LIMIT or external_heat > 0.0:
+    if delta_t_ad >= _ISOTHERMAL_DELTA_T_LIMIT or external_heat > 0.0 or surface_heat:
         return None
     return PhysicsReduction(
         id="isothermal",
         label="Assume isothermal",
         rationale=(
             f"Adiabatic temperature rise is {delta_t_ad:.3g} K (< {_ISOTHERMAL_DELTA_T_LIMIT:g} K) "
-            "and no external volumetric heat source is declared."
+            "and no external volumetric or surface heat input is declared."
         ),
         category="physics_toggle",
         accepted="isothermal" in spec.accepted_reductions,
@@ -523,11 +663,12 @@ def _dimensional_reduction(
     if spec.dimension != 3:
         return None, None
     scales = spec.characteristic_scales
+    factor = _length_scale_factor(spec)
     extents: list[tuple[str, float]] = []
     for axis in ("x", "y", "z"):
         value = scales.extent(axis)
         if value is not None and value > 0.0:
-            extents.append((axis, float(value)))
+            extents.append((axis, float(value) * factor))
     if len(extents) < 2:
         return None, None
 
@@ -542,7 +683,7 @@ def _dimensional_reduction(
     lateral_values = [value for _, value in laterals]
     cylindrical = spec.coordinate_system in _CYLINDRICAL_SYSTEMS or scales.radius is not None
     if cylindrical:
-        radius = float(scales.radius) if scales.radius is not None else max(lateral_values)
+        radius = float(scales.radius) * factor if scales.radius is not None else max(lateral_values)
         patch: dict[str, Any] = {
             "dimension": 2,
             "coordinate_system": "axisymmetric",
@@ -716,9 +857,8 @@ def analyze_symbolic(spec: ProjectSpec) -> SymbolicArtifact:
     tau_rxn: float | None = None
     bulk_field = _first_bulk_field(spec)
     if bulk_field is not None:
-        bulk_symbol = symbols[bulk_field.name]
         rate = _rate_expression(spec, bulk_field.name, ("bulk_source",), symbols)
-        derivative = sympy.diff(rate, bulk_symbol)
+        derivative = _effective_derivative(rate, bulk_field.name, symbols)
         derivative_value = _evaluate(derivative, environment)
         if derivative_value is not None and abs(derivative_value) > 0.0:
             tau_rxn = 1.0 / abs(derivative_value)
@@ -731,9 +871,8 @@ def analyze_symbolic(spec: ProjectSpec) -> SymbolicArtifact:
     tau_surf: float | None = None
     surface_field = _first_surface_field(spec)
     if surface_field is not None:
-        surface_symbol = symbols[surface_field.name]
         rate = _rate_expression(spec, surface_field.name, ("surface_source",), symbols)
-        derivative = sympy.diff(rate, surface_symbol)
+        derivative = _effective_derivative(rate, surface_field.name, symbols)
         derivative_value = _evaluate(derivative, environment)
         if derivative_value is not None and abs(derivative_value) > 0.0:
             tau_surf = 1.0 / abs(derivative_value)

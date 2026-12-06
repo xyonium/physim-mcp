@@ -14,7 +14,7 @@ runtime (DOLFINx, petsc4py, ...) so it stays cheap for the MCP server.
 
 from __future__ import annotations
 
-from physim_mcp.symbolic.analyzer import analyze_symbolic
+from physim_mcp.symbolic.analyzer import analyze_symbolic, expr_to_sympy
 from physim_mcp.symbolic.pint_checker import PINT, PintChecker, validate_spec
 
-__all__ = ["PINT", "PintChecker", "analyze_symbolic", "validate_spec"]
+__all__ = ["PINT", "PintChecker", "analyze_symbolic", "expr_to_sympy", "validate_spec"]

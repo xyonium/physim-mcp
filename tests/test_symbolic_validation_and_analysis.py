@@ -31,7 +31,7 @@ from physim_mcp.schemas.spec import (
     SurfaceFieldSpec,
     ThermalSpec,
 )
-from physim_mcp.symbolic.analyzer import analyze_symbolic
+from physim_mcp.symbolic.analyzer import analyze_symbolic, expr_to_sympy
 from physim_mcp.symbolic.pint_checker import PintChecker, validate_spec
 
 # ---------------------------------------------------------------------------
@@ -104,6 +104,7 @@ def _sample_sensor_spec(
         ParameterDecl(name="v_flow", value=1e-4, unit="m/s", role="operating"),
         ParameterDecl(name="dH_rxn", value=(-1.0 if q_rxn_small else -50000.0), unit="J/mol", role="kinetic"),
         ParameterDecl(name="q_flux", value=100.0, unit="W/m^2", role="operating"),
+        ParameterDecl(name="q_vol", value=1e4, unit="W/m^3", role="operating"),
         ParameterDecl(name="J_flux", value=1e-6, unit="mol/(m^2*s)", role="operating"),
     ]
 
@@ -671,3 +672,245 @@ def test_analyzer_handles_spec_without_surface_or_thermal_models():
     assert "tau_therm" not in artifact.timescales
     assert "surface_theta" not in artifact.equations
     assert artifact.dimensionless_numbers["Bi_T"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Fix Round 1: rate-law semantics, SI normalization, trace identity, heating,
+# Robin aliases, surface diffusion, velocity-unit selection
+# ---------------------------------------------------------------------------
+
+
+def test_rate_law_kind_target_and_region_compatibility():
+    # bulk_source must live on a subdomain, not an interface.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[0].domain_or_interface = "catalytic"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # bulk_source cannot target a surface field.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[0].target_field = "theta"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # bulk_source must be on a subdomain where the bulk field lives.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[0].domain_or_interface = "electrode"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_region" in _codes(issues)
+
+    # boundary_flux must live on a boundary/interface, not a subdomain.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[2].domain_or_interface = "film"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # boundary_flux cannot target a surface field.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[2].target_field = "theta"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # surface_source must target a surface field.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[1].target_field = "c_A"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # surface_source must live on the surface field's own interface.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[1].domain_or_interface = "film"
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # surface_heat_flux must target temperature...
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="surface_heat_flux", target_field="c_A", domain_or_interface="catalytic", expr="q_flux")
+    )
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # ...on a boundary/interface.
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="surface_heat_flux", target_field="T", domain_or_interface="film", expr="q_flux")
+    )
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # ...and only when the thermal model is enabled.
+    spec = _sample_sensor_spec(thermal_enabled=False)
+    spec.rate_laws.append(
+        RateLawSpec(kind="surface_heat_flux", target_field="T", domain_or_interface="catalytic", expr="q_flux")
+    )
+    ok, issues, _ = validate_spec(spec)
+    assert not ok
+    assert "rate_law_kind" in _codes(issues)
+
+    # Positive: thermal bulk_source / boundary_flux use heat-source/flux units.
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="bulk_source", target_field="T", domain_or_interface="film", expr="q_vol")
+    )
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="boundary_flux", target_field="T", domain_or_interface="outlet", expr="q_flux")
+    )
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+
+
+def test_thermal_declarations_are_normalized_to_si_in_analysis():
+    spec = _sample_sensor_spec()
+    spec.thermal.rho = parse_expr("1")
+    spec.thermal.rho_unit = "g/cm^3"
+    spec.thermal.k = parse_expr("600")
+    spec.thermal.k_unit = "mW/(m*K)"
+    h_t = next(parameter for parameter in spec.parameters if parameter.name == "h_T")
+    h_t.value = 60.0  # W/(m^2*K), large enough to separate Bi_T from tau_therm
+
+    ok, issues, si_params = validate_spec(spec)
+    assert ok, issues
+    assert math.isclose(si_params["thermal.rho"], 1000.0, rel_tol=1e-12)
+    assert math.isclose(si_params["thermal.k"], 0.6, rel_tol=1e-12)
+
+    artifact = analyze_symbolic(spec)
+    length = 10e-6
+    assert math.isclose(artifact.timescales["tau_therm"], 1000.0 * 1000.0 * length**2 / 0.6, rel_tol=1e-9)
+    assert math.isclose(artifact.dimensionless_numbers["Bi_T"], 60.0 * length / 0.6, rel_tol=1e-9)
+
+
+def test_characteristic_scale_units_are_normalized_to_metres():
+    spec = _sample_sensor_spec()
+    spec.characteristic_scales = CharacteristicScales(
+        L_z=0.01,
+        W_x=2.0,
+        W_y=2.0,
+        time_end=1.0,
+        units="mm",
+    )
+    artifact = analyze_symbolic(spec)
+    length = 0.01 * 1e-3
+    assert math.isclose(artifact.timescales["tau_diff"], length * length / 1e-9, rel_tol=1e-9)
+    patch = artifact.suggested_spec_patch
+    assert patch is not None
+    assert math.isclose(patch["observable_scaling"]["area_scale"], 4e-6, rel_tol=1e-9)
+    assert math.isclose(patch["observable_scaling"]["thin_extent"], length, rel_tol=1e-9)
+
+    # A non-length scale unit is rejected rather than silently mis-scaled.
+    bad = _sample_sensor_spec()
+    bad.characteristic_scales.units = "kg"
+    ok, issues, _ = validate_spec(bad)
+    assert not ok
+    assert "unit_mismatch" in _codes(issues)
+
+
+def test_operating_point_units_are_normalized_to_si_in_analysis():
+    spec = _sample_sensor_spec()
+    spec.rate_laws[0].expr = parse_expr("-k_rxn * c_A * (c_A / c_bulk)")
+    spec.operating_point.values["c_A"] = 1000.0
+    spec.operating_point.units["c_A"] = "umol/L"
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+
+    artifact = analyze_symbolic(spec)
+    # c_A = 1.0 mol/m^3 => dR/dc = -2*k_rxn*c_A/c_bulk = -2e-3 1/s.
+    assert math.isclose(artifact.timescales["tau_rxn"], 500.0, rel_tol=1e-9)
+
+
+def test_trace_sides_lower_to_distinct_symbols_and_derivatives():
+    spec = _sample_sensor_spec()
+    lowered = expr_to_sympy(parse_expr("trace(c_A, '+') - trace(c_A, '-')"), spec)
+    assert lowered != 0
+    assert "plus" in str(lowered) and "minus" in str(lowered)
+
+    # A rate law that uses only trace('+') still produces a reaction timescale.
+    spec = _sample_sensor_spec()
+    spec.rate_laws[0].expr = parse_expr("-k_rxn * trace(c_A, '+')")
+    artifact = analyze_symbolic(spec)
+    assert math.isclose(artifact.timescales["tau_rxn"], 1000.0, rel_tol=1e-9)
+    assert "-0.001" in artifact.jacobians["dR_c_A/dc_A"]
+
+    # Side-specific operating-point values override the bulk value; the total
+    # sensitivity sums the base/plus/minus partial derivatives.
+    spec = _sample_sensor_spec()
+    spec.interfaces[0].species_sides = {"c_A": "both"}
+    spec.rate_laws[0].expr = parse_expr("-k_rxn * trace(c_A, '+') * trace(c_A, '-')")
+    spec.operating_point.values["c_A__plus"] = 2.0
+    spec.operating_point.values["c_A__minus"] = 1.0
+    artifact = analyze_symbolic(spec)
+    assert math.isclose(artifact.timescales["tau_rxn"], 1.0 / (1e-3 * 3.0), rel_tol=1e-9)
+
+
+def test_isothermal_withheld_for_surface_heating():
+    # A surface_heat_flux rate law is an external heat source.
+    spec = _sample_sensor_spec()
+    spec.rate_laws.append(
+        RateLawSpec(kind="surface_heat_flux", target_field="T", domain_or_interface="catalytic", expr="q_flux")
+    )
+    artifact = analyze_symbolic(spec)
+    assert not any(reduction.id == "isothermal" for reduction in artifact.physics_reductions)
+
+    # A non-zero thermal Neumann BC is an external heat flux.
+    spec = _sample_sensor_spec()
+    spec.bcs.append(BCSpec(field="T", boundary="bottom", kind="neumann", expr="q_flux"))
+    artifact = analyze_symbolic(spec)
+    assert not any(reduction.id == "isothermal" for reduction in artifact.physics_reductions)
+
+
+def test_thermal_robin_alias_and_si_transfer_coefficient():
+    spec = _sample_sensor_spec()
+    spec.parameters.append(ParameterDecl(name="h_conv", value=10000.0, unit="mW/(m^2*K)", role="material"))
+    for bc in spec.bcs:
+        if bc.field == "T" and bc.kind == "robin":
+            bc.field = "temperature"
+            bc.htc = parse_expr("h_conv")
+    # Remove the h_T parameter so Bi_T can only come from the aliased Robin BC.
+    spec.parameters = [parameter for parameter in spec.parameters if parameter.name != "h_T"]
+
+    ok, issues, _ = validate_spec(spec)
+    assert ok, issues
+
+    artifact = analyze_symbolic(spec)
+    assert math.isclose(artifact.dimensionless_numbers["Bi_T"], 10.0 * 1e-5 / 0.6, rel_tol=1e-9)
+    # The validator-supported alias renders as the canonical T symbol.
+    assert artifact.equations["bc_3_temperature_outlet"].startswith("-k ")
+
+
+def test_surface_equation_includes_diffusion_when_nonzero():
+    spec = _sample_sensor_spec()
+    spec.surface_fields[0].surface_diffusivity = parse_expr("1e-12")
+    artifact = analyze_symbolic(spec)
+    assert "\\nabla_\\Gamma" in artifact.equations["surface_theta"]
+
+    zero_spec = _sample_sensor_spec()
+    zero_artifact = analyze_symbolic(zero_spec)
+    assert "\\nabla_\\Gamma" not in zero_artifact.equations["surface_theta"]
+
+
+def test_velocity_selection_requires_compatible_units():
+    spec = _sample_sensor_spec()
+    spec.parameters = [parameter for parameter in spec.parameters if parameter.name != "v_flow"]
+    spec.parameters.append(ParameterDecl(name="u", value=5.0, unit="J/mol", role="material"))
+    artifact = analyze_symbolic(spec)
+    assert artifact.dimensionless_numbers["Pe"] == 0.0
+
+    spec = _sample_sensor_spec()
+    spec.parameters = [parameter for parameter in spec.parameters if parameter.name != "v_flow"]
+    spec.parameters.append(ParameterDecl(name="u", value=0.01, unit="cm/s", role="operating"))
+    artifact = analyze_symbolic(spec)
+    assert math.isclose(artifact.dimensionless_numbers["Pe"], 1.0, rel_tol=1e-9)

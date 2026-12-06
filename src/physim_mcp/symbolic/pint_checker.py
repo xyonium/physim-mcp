@@ -344,6 +344,28 @@ class PintChecker:
     # -- declared units --------------------------------------------------------
 
     def _check_declared_units(self) -> None:
+        scale_unit = self._try_unit(self.spec.characteristic_scales.units)
+        if scale_unit is None:
+            self._error(
+                "invalid_unit",
+                f"characteristic_scales.units has an invalid unit "
+                f"{self.spec.characteristic_scales.units!r}",
+                path="characteristic_scales.units",
+            )
+        elif not _compatible(scale_unit, _parse_unit("m")):
+            self._error(
+                "unit_mismatch",
+                f"characteristic_scales.units must be a length unit, got "
+                f"'{_unit_text(scale_unit)}'",
+                path="characteristic_scales.units",
+            )
+        for name, unit_text in self.spec.operating_point.units.items():
+            if unit_text and self._try_unit(unit_text) is None:
+                self._error(
+                    "invalid_unit",
+                    f"operating_point.units['{name}'] has an invalid unit {unit_text!r}",
+                    path=f"operating_point.units.{name}",
+                )
         for bulk_field in self.spec.bulk_fields:
             unit = self._try_unit(bulk_field.unit)
             if _unit_is_offset(unit):
@@ -856,10 +878,17 @@ class PintChecker:
     # -- rate laws and boundary conditions -------------------------------------
 
     def _expected_rate_unit(self, rate_law: RateLawSpec) -> pint.Unit | None:
+        target = rate_law.target_field
+        thermal_target = (
+            target in ("T", "temperature")
+            and target not in self._bulk
+            and target not in self._surface
+            and self.spec.thermal.enabled
+        )
         if rate_law.kind == "bulk_source":
-            return _parse_unit(_EXPECTED_SUBSTANCE_PER_VOLUME_TIME)
+            return _parse_unit(_EXPECTED_HEAT_SOURCE if thermal_target else _EXPECTED_SUBSTANCE_PER_VOLUME_TIME)
         if rate_law.kind == "boundary_flux":
-            return _parse_unit(_EXPECTED_SUBSTANCE_PER_AREA_TIME)
+            return _parse_unit(_EXPECTED_HEAT_FLUX if thermal_target else _EXPECTED_SUBSTANCE_PER_AREA_TIME)
         if rate_law.kind == "surface_source":
             surface_field = self._surface.get(rate_law.target_field)
             if surface_field is not None and surface_field.representation == "concentration":
@@ -907,13 +936,14 @@ class PintChecker:
 
             region = rate_law.domain_or_interface
             interface = self._interfaces.get(region)
+            region_declared = region in self._subdomains or region in self._interfaces or region in self._boundaries
             if not region:
                 self._error(
                     "unknown_region",
                     f"{path}: rate law must declare domain_or_interface",
                     path=path,
                 )
-            elif region not in self._subdomains and region not in self._interfaces and region not in self._boundaries:
+            elif not region_declared:
                 self._error(
                     "unknown_region",
                     f"{path}: rate law region '{region}' is not a declared subdomain/interface/boundary",
@@ -921,26 +951,7 @@ class PintChecker:
                     path=path,
                 )
             else:
-                if target_kind == "bulk" and region in self._subdomains:
-                    field = self._bulk[rate_law.target_field]
-                    if field.domains and region not in field.domains:
-                        self._error(
-                            "rate_law_region",
-                            f"{path}: field '{rate_law.target_field}' is not defined on subdomain "
-                            f"'{region}'",
-                            field=rate_law.target_field,
-                            path=path,
-                        )
-                if target_kind == "surface":
-                    declared_interface = self._surface[rate_law.target_field].interface
-                    if region != declared_interface:
-                        self._error(
-                            "rate_law_region",
-                            f"{path}: surface field '{rate_law.target_field}' lives on "
-                            f"'{declared_interface}', not '{region}'",
-                            field=rate_law.target_field,
-                            path=path,
-                        )
+                self._check_rate_law_semantics(rate_law, target_kind, region, path)
 
             if interface is not None and rate_law.side in ("plus", "minus"):
                 declared_side = interface.species_sides.get(rate_law.target_field)
@@ -962,6 +973,116 @@ class PintChecker:
                 code="rate_law_unit",
                 interface=interface,
             )
+
+    def _check_rate_law_semantics(
+        self,
+        rate_law: RateLawSpec,
+        target_kind: str | None,
+        region: str,
+        path: str,
+    ) -> None:
+        """Validate the kind/target/region contract of a rate law."""
+        kind = rate_law.kind
+        target = rate_law.target_field
+        on_subdomain = region in self._subdomains
+        on_surface = region in self._interfaces or region in self._boundaries
+
+        if kind == "bulk_source":
+            if target_kind not in ("bulk", "thermal"):
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: bulk_source must target a bulk field or the thermal field, "
+                    f"got '{target}'",
+                    field=target or None,
+                    path=path,
+                )
+            if not on_subdomain:
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: bulk_source must live on a declared subdomain, got region '{region}'",
+                    field=region,
+                    path=path,
+                )
+            elif target_kind == "bulk":
+                field = self._bulk[target]
+                if field.domains and region not in field.domains:
+                    self._error(
+                        "rate_law_region",
+                        f"{path}: field '{target}' is not defined on subdomain '{region}'",
+                        field=target,
+                        path=path,
+                    )
+            elif target_kind == "thermal" and self.spec.thermal.domains:
+                if region not in self.spec.thermal.domains:
+                    self._error(
+                        "rate_law_region",
+                        f"{path}: thermal field is not defined on subdomain '{region}'",
+                        field=target,
+                        path=path,
+                    )
+
+        elif kind == "boundary_flux":
+            if target_kind not in ("bulk", "thermal"):
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: boundary_flux must target a bulk field or the thermal field, "
+                    f"got '{target}'",
+                    field=target or None,
+                    path=path,
+                )
+            if not on_surface:
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: boundary_flux must live on a declared boundary/interface, "
+                    f"got region '{region}'",
+                    field=region,
+                    path=path,
+                )
+
+        elif kind == "surface_source":
+            if target_kind != "surface":
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: surface_source must target a declared surface field, got '{target}'",
+                    field=target or None,
+                    path=path,
+                )
+            if not on_surface:
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: surface_source must live on a declared boundary/interface, "
+                    f"got region '{region}'",
+                    field=region,
+                    path=path,
+                )
+            elif target_kind == "surface":
+                declared_interface = self._surface[target].interface
+                if region != declared_interface:
+                    self._error(
+                        "rate_law_region",
+                        f"{path}: surface field '{target}' lives on '{declared_interface}', "
+                        f"not '{region}'",
+                        field=target,
+                        path=path,
+                    )
+
+        elif kind == "surface_heat_flux":
+            if target not in ("T", "temperature") or not self.spec.thermal.enabled:
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: surface_heat_flux must target the thermal field 'T'/'temperature' "
+                    "with thermal transport enabled",
+                    field=target or None,
+                    path=path,
+                )
+            if not on_surface:
+                self._error(
+                    "rate_law_kind",
+                    f"{path}: surface_heat_flux must live on a declared boundary/interface, "
+                    f"got region '{region}'",
+                    field=region,
+                    path=path,
+                )
 
     @staticmethod
     def _is_temperature_field(name: str, unit: pint.Unit | None) -> bool:
@@ -1182,7 +1303,9 @@ class PintChecker:
             ):
                 constant = _constant_value(expression)
                 if constant is not None:
-                    si_params.setdefault(name, _si_value(constant, unit_text))
+                    converted = _si_value(constant, unit_text)
+                    si_params.setdefault(name, converted)
+                    si_params.setdefault(f"thermal.{name}", converted)
         for name, value in operating_point.values.items():
             if name in si_params:
                 continue
