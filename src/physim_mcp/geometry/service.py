@@ -111,6 +111,46 @@ def _unit_factor(units: str) -> float:
     return _UNIT_TO_M.get(key, 1.0)
 
 
+def _explicit_axis_scale(scales: CharacteristicScales, axis: str) -> float | None:
+    """Axis length without the ``CharacteristicScales.extent`` radius fallback.
+
+    ``extent(axis)`` falls back to ``radius`` for every axis, which turns a
+    declared outer radius into a bogus axial/radial *extent*.  Radius is checked
+    separately against the outer radial bound, so only explicitly declared axis
+    lengths participate in the per-axis comparison here.
+    """
+    for attribute in (f"L_{axis}", f"W_{axis}"):
+        candidate = getattr(scales, attribute, None)
+        if candidate is not None:
+            return candidate
+    fallback = {
+        "x": ("length", "width"),
+        "y": ("width", "height", "thickness"),
+        "z": ("height", "thickness"),
+    }[axis]
+    for attribute in fallback:
+        candidate = getattr(scales, attribute, None)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def _outer_radial_bound(bounding_box: Mapping[str, Any]) -> float | None:
+    """Largest |radial coordinate| in the bounding box (``r1``, not ``r1 - r0``)."""
+    if not bounding_box:
+        return None
+    if "x" in bounding_box:
+        bounds = bounding_box["x"]
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+            return max(abs(float(bounds[0])), abs(float(bounds[1])))
+        return None
+    low = bounding_box.get("min")
+    high = bounding_box.get("max")
+    if low is None or high is None or len(low) < 1 or len(high) < 1:
+        return None
+    return max(abs(float(low[0])), abs(float(high[0])))
+
+
 def _axis_extent(bounding_box: Mapping[str, Any], axis: str) -> float | None:
     """Extent along ``axis`` from ``{"x": [min, max]}`` (or min/max arrays)."""
     if not bounding_box:
@@ -143,7 +183,7 @@ def _scale_report(
     warnings: list[dict[str, Any]] = []
 
     for axis in _AXES:
-        declared = scales.extent(axis)
+        declared = _explicit_axis_scale(scales, axis)
         if declared is None:
             continue
         declared_m = float(declared) * factor
@@ -173,12 +213,13 @@ def _scale_report(
         radius_m = float(scales.radius) * factor
         normalized["radius"] = radius_m
         if spec.coordinate_system == "axisymmetric":
-            actual_radius = _axis_extent(bounding_box, "x")
+            # x is the radial coordinate: use the outer bound r1, never r1 - r0.
+            actual_radius = _outer_radial_bound(bounding_box)
         else:
             x_extent = _axis_extent(bounding_box, "x") or 0.0
             y_extent = _axis_extent(bounding_box, "y") or 0.0
             actual_radius = max(x_extent, y_extent) / 2.0
-        if actual_radius and radius_m > 0.0:
+        if actual_radius is not None and actual_radius > 0.0 and radius_m > 0.0:
             ratio = actual_radius / radius_m
             if ratio > 2.0 or ratio < 0.5:
                 warnings.append(

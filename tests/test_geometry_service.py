@@ -343,3 +343,121 @@ async def test_gmsh_native_named_dimension_expressions(tmp_path):
     assert art.bounding_box_m["x"] == pytest.approx([0.0, 1.25e-3], abs=1e-15)
     assert art.parameters["base"] == "0.001"
     assert art.parameters["Substrate.x1"] == "0.001"
+
+
+@pytest.mark.asyncio
+async def test_axisymmetric_annulus_uses_outer_radius_for_scale_check(tmp_path):
+    art = await geometry_build(
+        tmp_path,
+        mode="gmsh_native",
+        payload={
+            "dimension": 2,
+            "coordinate_system": "axisymmetric",
+            "regions": [
+                {
+                    "name": "Annulus",
+                    "shape": "ring",
+                    "r0": 9e-3,
+                    "r1": 10e-3,
+                    "z0": 0.0,
+                    "z1": 1e-3,
+                }
+            ],
+        },
+        spec=None,
+    )
+    expected = 3.141592653589793 * (10e-3**2 - 9e-3**2) * 1e-3
+    assert art.total_volume_m3 == pytest.approx(expected, rel=1e-12)
+    assert art.bounding_box_m["x"] == pytest.approx([9e-3, 10e-3], abs=1e-15)
+
+    spec = ProjectSpec(
+        dimension=2,
+        coordinate_system="axisymmetric",
+        characteristic_scales=CharacteristicScales(radius=10e-3, units="m"),
+    )
+    report = await geometry_inspect(tmp_path, spec=spec)
+    # r1 (10 mm) matches the declared radius; r1 - r0 must not be reported as radius.
+    assert report["scale_warnings"] == []
+    assert report["characteristic_scales"]["normalized_m"]["radius"] == pytest.approx(
+        10e-3
+    )
+
+
+@pytest.mark.asyncio
+async def test_gmsh_native_rejects_negative_axisymmetric_radii(tmp_path):
+    for index, region in enumerate(
+        (
+            {"name": "Ring", "shape": "ring", "r0": -2e-3, "r1": -1e-3, "z0": 0.0, "z1": 1e-3},
+            {"name": "Rect", "x0": -2e-3, "x1": -1e-3, "y0": 0.0, "y1": 1e-3},
+        )
+    ):
+        with pytest.raises(ValueError, match="inner radius"):
+            await geometry_build(
+                tmp_path / f"negative_{index}",
+                mode="gmsh_native",
+                payload={
+                    "dimension": 2,
+                    "coordinate_system": "axisymmetric",
+                    "regions": [region],
+                },
+                spec=None,
+            )
+        # No native_spec.json may be written for rejected geometry.
+        assert not (
+            tmp_path / f"negative_{index}" / "geometry/native_spec.json"
+        ).exists()
+
+
+@pytest.mark.asyncio
+async def test_gmsh_native_rejects_bad_dimensions_and_cross_section_areas(tmp_path):
+    base_region = {"name": "Layer", "x0": 0.0, "x1": 1e-3}
+
+    for index, dimension in enumerate((1.9, True, "1.9")):
+        with pytest.raises(ValueError, match="dimension"):
+            await geometry_build(
+                tmp_path / f"dimension_{index}",
+                mode="gmsh_native",
+                payload={"dimension": dimension, "regions": [base_region]},
+                spec=None,
+            )
+
+    bad_areas = (0, -1e-6, "1 mm")
+    for index, area in enumerate(bad_areas):
+        with pytest.raises(ValueError, match="area"):
+            await geometry_build(
+                tmp_path / f"area_{index}",
+                mode="gmsh_native",
+                payload={
+                    "dimension": 1,
+                    "cross_section_area_m2": area,
+                    "regions": [base_region],
+                },
+                spec=None,
+            )
+
+    with pytest.raises(ValueError, match="positive"):
+        await geometry_build(
+            tmp_path / "depth_zero",
+            mode="gmsh_native",
+            payload={
+                "dimension": 2,
+                "thickness_m": 0.0,
+                "regions": [
+                    {"name": "Plate", "x0": 0.0, "x1": 1e-3, "y0": 0.0, "y1": 1e-3}
+                ],
+            },
+            spec=None,
+        )
+
+    # An explicit area unit is accepted and converted to SI.
+    art = await geometry_build(
+        tmp_path / "area_unit",
+        mode="gmsh_native",
+        payload={
+            "dimension": 1,
+            "cross_section_area_m2": "1 mm^2",
+            "regions": [base_region],
+        },
+        spec=None,
+    )
+    assert art.total_volume_m3 == pytest.approx(1e-9, rel=1e-12)

@@ -79,6 +79,34 @@ _UNIT_TO_M: dict[str, float] = {
 _LENGTH_PATTERN = re.compile(
     r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zµ]+)?\s*$"
 )
+_AREA_PATTERN = re.compile(
+    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zµ0-9^²]*)\s*$"
+)
+_AREA_UNIT_TO_M2: dict[str, float] = {
+    "m^2": 1.0,
+    "m2": 1.0,
+    "m²": 1.0,
+    "cm^2": 1e-4,
+    "cm2": 1e-4,
+    "cm²": 1e-4,
+    "mm^2": 1e-6,
+    "mm2": 1e-6,
+    "mm²": 1e-6,
+    "um^2": 1e-12,
+    "um2": 1e-12,
+    "µm^2": 1e-12,
+    "µm2": 1e-12,
+    "µm²": 1e-12,
+    "nm^2": 1e-18,
+    "nm2": 1e-18,
+    "nm²": 1e-18,
+    "in^2": 0.0254**2,
+    "in2": 0.0254**2,
+    "in²": 0.0254**2,
+    "ft^2": 0.3048**2,
+    "ft2": 0.3048**2,
+    "ft²": 0.3048**2,
+}
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _UNIT_ALTERNATION = "|".join(
@@ -179,6 +207,50 @@ def _evaluate_length_expression(text: str, names: Mapping[str, float]) -> float:
         )
 
     return walk(parsed.body)
+
+
+def _parse_area(value: Any, *, context: str) -> float:
+    """Parse a cross-sectional area into square metres (never a bare length)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{context}: expected an area, got a boolean")
+    if isinstance(value, (int, float)):
+        magnitude = float(value)
+        unit_factor = 1.0
+    elif isinstance(value, str):
+        match = _AREA_PATTERN.match(value)
+        if match is None:
+            raise ValueError(
+                f"{context}: cannot parse area {value!r}; use a number (SI m^2) "
+                "or a unit string such as '1 mm^2'"
+            )
+        magnitude = float(match.group(1))
+        unit = (match.group(2) or "m^2").strip().lower()
+        if unit in _UNIT_TO_M:
+            raise ValueError(
+                f"{context}: {value!r} uses a length unit; cross_section_area_m2 "
+                "needs an area unit such as '1 mm^2'"
+            )
+        if unit not in _AREA_UNIT_TO_M2:
+            raise ValueError(
+                f"{context}: unknown area unit {unit!r} in {value!r}; use m^2, cm^2, "
+                "mm^2, um^2, nm^2, in^2 or ft^2"
+            )
+        unit_factor = _AREA_UNIT_TO_M2[unit]
+    else:
+        raise ValueError(f"{context}: expected an area, got {type(value).__name__}")
+    area = magnitude * unit_factor
+    if not math.isfinite(area) or area <= 0.0:
+        raise ValueError(f"{context}: area must be finite and positive, got {value!r}")
+    return area
+
+
+def _optional_area(
+    definition: Mapping[str, Any], keys: Sequence[str], *, context: str
+) -> float | None:
+    for key in keys:
+        if key in definition and definition[key] is not None:
+            return _parse_area(definition[key], context=context)
+    return None
 
 
 def _parse_length(
@@ -291,11 +363,20 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     """Validate and convert a native geometry definition into an SI document."""
     if not isinstance(definition, Mapping):
         raise ValueError("native geometry definition must be a mapping")
+    raw_dimension = definition.get("dimension", 2)
+    if isinstance(raw_dimension, bool):
+        raise ValueError(
+            f"native 'dimension' must be an integer 1 or 2, got {raw_dimension!r}"
+        )
+    if isinstance(raw_dimension, float) and not raw_dimension.is_integer():
+        raise ValueError(
+            f"native 'dimension' must be an integer 1 or 2, got {raw_dimension!r}"
+        )
     try:
-        dimension = int(definition.get("dimension", 2))
+        dimension = int(raw_dimension)
     except (TypeError, ValueError):
         raise ValueError(
-            f"native 'dimension' must be 1 or 2, got {definition.get('dimension')!r}"
+            f"native 'dimension' must be an integer 1 or 2, got {raw_dimension!r}"
         ) from None
     if dimension not in (1, 2):
         raise ValueError(f"native geometry supports dimension 1 or 2, got {dimension}")
@@ -333,10 +414,9 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     area: float | None = None
     notes: list[str] = []
     if dimension == 1:
-        area = _optional_length(
+        area = _optional_area(
             definition,
             ("cross_section_area_m2", "cross_section_area", "area_m2"),
-            names=resolution,
             context="cross_section_area_m2",
         )
         if area is None:
@@ -355,6 +435,10 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
             thickness = 1.0
             notes.append(
                 "No out-of-plane thickness_m supplied: 1 m assumed for the 2D planar volume."
+            )
+        if not math.isfinite(thickness) or thickness <= 0.0:
+            raise ValueError(
+                f"thickness_m must be finite and positive, got {thickness!r}"
             )
 
     resolved_regions: list[dict[str, Any]] = []
@@ -443,6 +527,10 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
                     if height is None:
                         raise ValueError(f"{context}: needs z1/y1 or height")
                     z1 = z0 + height
+                if coordinate_system == "axisymmetric" and r0 < 0.0:
+                    raise ValueError(
+                        f"{context}: axisymmetric inner radius r0 must be >= 0, got {r0!r}"
+                    )
                 if not r1 > r0:
                     raise ValueError(f"{context}: r1/radius must be greater than r0")
                 if not z1 > z0:
@@ -476,6 +564,10 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
                 if not y1 > y0:
                     raise ValueError(f"{context}: y1 must be greater than y0")
                 if coordinate_system == "axisymmetric":
+                    if x0 < 0.0:
+                        raise ValueError(
+                            f"{context}: axisymmetric inner radius x0/r0 must be >= 0, got {x0!r}"
+                        )
                     volume = math.pi * (x1 * x1 - x0 * x0) * (y1 - y0)
                     bounds = {"x": [x0, x1], "y": [y0, y1], "z": [0.0, 0.0]}
                 else:
@@ -487,6 +579,13 @@ def normalise_native_definition(definition: Mapping[str, Any]) -> dict[str, Any]
                     "bounds_m": bounds,
                     "volume_m3": volume,
                 }
+        volume = float(resolved["volume_m3"])
+        if not math.isfinite(volume) or volume <= 0.0:
+            raise ValueError(
+                f"{context}: computed volume {volume!r} m^3 must be finite and positive"
+            )
+        resolved["volume_m3"] = volume
+
         # Flatten the SI bounds as well, so consumers can read either shape.
         bounds = resolved["bounds_m"]
         resolved.update(
@@ -624,7 +723,6 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
 
     spec_path = out / NATIVE_SPEC_FILENAME
     schematic_path = out / NATIVE_SCHEMATIC_FILENAME
-    _write_json(spec_path, document)
 
     deterministic = {key: value for key, value in document.items() if key != "created_at"}
     spec_digest = hashlib.sha256(
@@ -635,8 +733,6 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
     geometry_hash = compute_geometry_hash(
         "gmsh_native", body_names, parameters, {"native_spec": spec_digest}
     )
-
-    _render_schematic(document, schematic_path)
     sweep_eligibility = {
         "geometry_parametric": True,
         "material_operating": True,
@@ -646,7 +742,9 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
         "parameters": sorted(parameters),
         "supported_sweeps": ["material", "operating", "geometry"],
     }
-    return GeometryArtifact(
+    # Validate the artifact before touching disk: an invalid volume or bbox must
+    # never leave a native_spec.json behind that downstream stages might consume.
+    artifact = GeometryArtifact(
         geometry_hash=geometry_hash,
         mode="gmsh_native",
         source_kind="native",
@@ -669,3 +767,7 @@ def build_native_geometry(definition: dict, out_dir: Path) -> GeometryArtifact:
             "all lengths stored in SI metres"
         ),
     )
+
+    _render_schematic(document, schematic_path)
+    _write_json(spec_path, document)
+    return artifact

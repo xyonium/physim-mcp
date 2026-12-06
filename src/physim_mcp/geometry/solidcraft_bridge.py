@@ -393,6 +393,14 @@ class SolidCraftSession:
             return payload
         return {"value": payload}
 
+    @staticmethod
+    def _require_written(path: Path, label: str) -> None:
+        """Require a tool to have produced a non-empty file."""
+        if not path.exists() or path.stat().st_size <= 0:
+            raise SolidCraftError(
+                f"{label} did not produce a non-empty file at {path}"
+            )
+
     def _check_inside(self, path: str | Path, *, label: str) -> Path:
         """Resolve ``path`` and require it to live under the allowed root."""
         resolved = Path(path).expanduser().resolve()
@@ -467,11 +475,9 @@ class SolidCraftSession:
         step_path = out / "model.step"
         await self._call("save", {"path": str(sc_path)})
         await self._call("export", {"path": str(step_path), "format": "step"})
+        self._require_written(sc_path, "SolidCraft save")
+        self._require_written(step_path, "SolidCraft STEP export")
         previews = await self.render_views(out)
-        if not sc_path.exists() or not step_path.exists():
-            raise SolidCraftError(
-                f"SolidCraft did not write both model files under {out}"
-            )
 
         discovered = _parameters_from_inspect(inspect)
         if parameters:
@@ -580,6 +586,7 @@ class SolidCraftSession:
 
         step_path = out / "model.step"
         await self._call("export", {"path": str(step_path), "format": "step"})
+        self._require_written(step_path, "SolidCraft STEP export")
         previews = await self.render_views(out)
         parameters = _parameters_from_inspect(inspect)
         bodies = _bodies_si(inspect.get("bodies") or [])
