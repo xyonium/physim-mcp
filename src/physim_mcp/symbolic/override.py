@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,7 @@ _CODE_CALL = "override_call"
 _CODE_ATTRIBUTE = "override_attribute"
 _CODE_DRY_RUN = "override_dry_run"
 _CODE_BUNDLE = "override_bundle"
+_CODE_FORM_COMPILE = "override_form_compile_error"
 _CODE_UNVERIFIED = "override_custom_unverified"
 
 
@@ -355,12 +357,36 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
         ),
     )
 
+    # Put surface species on codim-1 facet submeshes (with their entity maps)
+    # exactly as Task 7 will, so the dry run exercises genuine mixed-domain
+    # compilation rather than a parent-mesh approximation.
+    surface_regions: dict[str, tuple[Any, Any]] = {}
+    surface_region_by_name: dict[str, str] = {}
+    if spec is not None and dimension >= 2:
+        for surface_field in spec.surface_fields:
+            region = surface_field.interface
+            surface_region_by_name[surface_field.name] = region
+            if region in surface_regions:
+                continue
+            tag = facet_tag_ids.get(region)
+            if tag is None:
+                continue
+            region_facets = facet_tags.indices[facet_tags.values == tag]
+            if region_facets.size == 0:
+                region_facets = np.arange(facet_count, dtype=np.int32)
+            submesh, entity_map = dmesh.create_submesh(
+                mesh, tdim - 1, region_facets
+            )[:2]
+            surface_regions[region] = (submesh, entity_map)
+
     spaces: dict[str, Any] = {}
     functions: dict[str, Any] = {}
     prev_functions: dict[str, Any] = {}
     test_functions: dict[str, Any] = {}
     for name in field_names:
-        space = fem.functionspace(mesh, ("Lagrange", 1))
+        region = surface_region_by_name.get(name)
+        source_mesh = surface_regions[region][0] if region in surface_regions else mesh
+        space = fem.functionspace(source_mesh, ("Lagrange", 1))
         spaces[name] = space
         functions[name] = fem.Function(space)
         prev_functions[name] = fem.Function(space)
@@ -370,16 +396,35 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
         name: fem.Constant(mesh, np.float64(0.0)) for name in surface_names
     }
 
+    submeshes = dict(submeshes)
+    for region, (submesh, _entity_map) in surface_regions.items():
+        submeshes[region] = submesh
+    if spec is None:
+        dx_surface_measures: Mapping[str, Any] = surface_measures
+    else:
+        dx_surface_measures = {
+            name: ufl.Measure("dx", domain=mesh) for name in surface_measures
+        }
+        for region, (submesh, _entity_map) in surface_regions.items():
+            dx_surface_measures[region] = ufl.Measure("dx", domain=submesh)
+
     return FormContext(
         mesh=mesh,
         submeshes=submeshes,
-        entity_maps=[],
+        entity_maps=[entity_map for _submesh, entity_map in surface_regions.values()],
         cell_tags=cell_tags,
         facet_tags=facet_tags,
-        dx_parent=ufl.Measure("dx", domain=mesh),
-        ds_parent=ufl.Measure("ds", domain=mesh),
-        dS_interfaces=interface_measures,  # type: ignore[arg-type]
-        dx_surfaces=surface_measures,  # type: ignore[arg-type]
+        dx_parent=ufl.Measure("dx", domain=mesh, subdomain_data=cell_tags),
+        ds_parent=ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags),
+        dS_interfaces=(
+            interface_measures
+            if spec is None
+            else {
+                name: ufl.Measure("dS", domain=mesh, subdomain_data=facet_tags)
+                for name in interface_measures
+            }
+        ),
+        dx_surfaces=dx_surface_measures,  # type: ignore[arg-type]
         spaces=spaces,
         functions=functions,
         prev_functions=prev_functions,
@@ -393,6 +438,137 @@ def _synthetic_context(spec: ProjectSpec | None) -> FormContext:
         cell_tag_ids=cell_tag_ids,
         facet_tag_ids=facet_tag_ids,
     )
+
+
+def _form_validation_issues(
+    bundle: FormBundle,
+    context: FormContext,
+    target_path: Path,
+) -> list[ValidationIssue]:
+    """Compile every returned UFL form against the synthetic context.
+
+    Construction alone only proves that Python/UFL accepted the objects; the
+    form compiler is what rejects bare expressions, wrong integration meshes and
+    shape mismatches.  Failures are reported as Gate-A issues instead of
+    surfacing at solve time.
+    """
+    import dolfinx.fem
+    import ufl
+
+    issues: list[ValidationIssue] = []
+    entity_maps = list(bundle.entity_maps) or list(context.entity_maps)
+    path = str(target_path)
+
+    def compile_term(term: Any, label: str) -> None:
+        if not isinstance(term, ufl.Form):
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label} is {type(term).__name__}, not an integrated ufl.Form; "
+                    "multiply the integrand by a measure (e.g. ctx.dx_parent)",
+                    path=path,
+                    suggestion="Wrap every residual term with its integration measure.",
+                )
+            )
+            return
+        try:
+            dolfinx.fem.form(term, entity_maps=entity_maps)
+        except Exception as error:
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label} failed to compile: {type(error).__name__}: {error}",
+                    path=path,
+                    suggestion="Check element/measure compatibility and that every "
+                    "coefficient/test function lives on the integration mesh.",
+                )
+            )
+
+    if bundle.unknowns and not bundle.residual_blocks:
+        issues.append(
+            _issue(
+                "error",
+                _CODE_FORM_COMPILE,
+                "FormBundle declares unknowns but no residual_blocks",
+                path=path,
+            )
+        )
+    for block in bundle.residual_blocks:
+        if not block.terms:
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"ResidualBlock({block.unknown_name!r}) has no terms",
+                    path=path,
+                )
+            )
+            continue
+        for index, term in enumerate(block.terms):
+            compile_term(term, f"residual_blocks[{block.unknown_name!r}].terms[{index}]")
+
+    for name, term in (bundle.conservation_terms or {}).items():
+        compile_term(term, f"conservation_terms[{name!r}]")
+
+    for name, descriptor in bundle.observables.items():
+        label = f"observables[{name!r}]"
+        if isinstance(descriptor, ufl.Form):
+            compile_term(descriptor, label)
+            continue
+        if not isinstance(descriptor, Mapping):
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label} must be a ufl.Form or a descriptor mapping, got "
+                    f"{type(descriptor).__name__}",
+                    path=path,
+                )
+            )
+            continue
+        expression = descriptor.get("expr")
+        measure = descriptor.get("measure")
+        if expression is None:
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label} descriptor has no 'expr' integrand",
+                    path=path,
+                )
+            )
+            continue
+        if not isinstance(expression, ufl.core.expr.Expr):
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label}['expr'] must be a UFL expression, got "
+                    f"{type(expression).__name__}",
+                    path=path,
+                )
+            )
+            continue
+        if measure is None:
+            # Point observables are evaluated directly, not assembled.
+            continue
+        try:
+            combined = expression * measure
+        except Exception as error:
+            issues.append(
+                _issue(
+                    "error",
+                    _CODE_FORM_COMPILE,
+                    f"{label} could not combine 'expr' with its measure: "
+                    f"{type(error).__name__}: {error}",
+                    path=path,
+                )
+            )
+            continue
+        compile_term(combined, label)
+    return issues
 
 
 def _dry_run(source: str, target_path: Path, spec: ProjectSpec | None) -> tuple[list[ValidationIssue], FormBundle | None]:
@@ -454,14 +630,26 @@ def _dry_run(source: str, target_path: Path, spec: ProjectSpec | None) -> tuple[
             )
         )
         return issues, None
+    issues.extend(_form_validation_issues(bundle, context, target_path))
     return issues, bundle
 
 
 def _write_atomically(target_path: Path, source: str) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target_path.with_name(f".{target_path.name}.tmp")
+    handle = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=target_path.parent,
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    temporary = Path(handle.name)
     try:
-        temporary.write_text(source, encoding="utf-8")
+        with handle:
+            handle.write(source)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, target_path)
     finally:
         if temporary.exists():

@@ -156,6 +156,55 @@ def _two_domain_interface_spec() -> ProjectSpec:
     )
 
 
+def _exterior_surface_spec() -> ProjectSpec:
+    """Bulk species plus a coverage species on an exterior boundary."""
+    base = _two_domain_interface_spec()
+    surface = SurfaceFieldSpec(
+        name="theta_s",
+        interface="electrode",
+        representation="coverage",
+        gamma_max=ParameterDecl(name="Gamma_max", value=1.0e-5, unit="mol/m^2"),
+        surface_diffusivity="D_s",
+        initial_value=0.0,
+    )
+    return base.model_copy(
+        update={
+            "surface_fields": [surface],
+            "rate_laws": [
+                RateLawSpec(
+                    kind="boundary_flux",
+                    target_field="c_A",
+                    domain_or_interface="electrode",
+                    expr="k_ads * c_A * (1 - theta_s)",
+                ),
+                RateLawSpec(
+                    kind="surface_source",
+                    target_field="theta_s",
+                    domain_or_interface="electrode",
+                    expr="-k_cat * theta_s",
+                ),
+            ],
+            "observables": [
+                ObservableSpec(
+                    name="c_avg", kind="volume_average", field="c_A", region="Film"
+                ),
+                ObservableSpec(
+                    name="theta_avg",
+                    kind="surface_average",
+                    field="theta_s",
+                    region="electrode",
+                ),
+                ObservableSpec(
+                    name="I_electrode",
+                    kind="boundary_flux",
+                    field="c_A",
+                    region="electrode",
+                ),
+            ],
+        }
+    )
+
+
 def _1d_point_surface_spec() -> ProjectSpec:
     """1D slab with a 0D point-bound coverage species."""
     return ProjectSpec(
@@ -450,9 +499,15 @@ def test_generated_source_reductions_interface_and_1d(tmp_path: Path) -> None:
     interface_source, _ = generate_weak_form_source(interface_spec)
     assert 'ctx.functions["c_A"]("+")' in interface_source
     assert 'ctx.test_functions["c_A"]("+")' in interface_source
+    # UFL requires the interior-facet *argument* q to be restricted; the
+    # surface coefficient theta stays unrestricted (single-valued submesh).
+    assert 'ctx.test_functions["theta"]("+")' in interface_source
     assert 'ctx.functions["theta"]("' not in interface_source
     assert 'ctx.dS_interfaces["gamma"]' in interface_source
     assert 'ctx.dx_surfaces["gamma"]' in interface_source
+    # Surface diffusion is evaluated at build time (FFCx cannot mix parent
+    # Constants into facet-submesh integrals).
+    assert '_param_value(ctx, "D_s")' in interface_source
     assert "ScalarODEBlock(" not in interface_source
     assert interface_source.count("ResidualBlock(") == 2  # c_A and theta
 
@@ -643,6 +698,7 @@ def test_generated_modules_pass_override_dry_run(tmp_path: Path) -> None:
         _two_domain_interface_spec().model_copy(
             update={"coordinate_system": "axisymmetric"}
         ),
+        _exterior_surface_spec(),
         _axisymmetric_michaelis_menten_spec().model_copy(
             update={
                 "boundaries": [BoundarySpec(name="inlet", physical_tag=7)],
@@ -762,12 +818,13 @@ def test_interface_surface_coupling_signs_and_restrictions() -> None:
     assert 'ctx.test_functions["c_A"]("+")' in source
     # Surface balance: Gamma_max (theta - theta_n)/dt - Gamma_max S - J.
     assert 'ctx.params["Gamma_max"]) * ((ctx.functions["theta"] - ctx.prev_functions["theta"]) / ctx.dt)' in source
-    assert '-(-ctx.params["k_des"] * ctx.functions["theta"] + ctx.functions["c_A"]("+") * ctx.params["k_ads"] * (1 - ctx.functions["theta"])) * ctx.test_functions["theta"]' in source
+    assert '-(-ctx.params["k_des"] * ctx.functions["theta"] + ctx.functions["c_A"]("+") * ctx.params["k_ads"] * (1 - ctx.functions["theta"])) * ctx.test_functions["theta"]("+")' in source
     # Surface diffusion lives on its own codim-1 measure (multi-domain block).
     assert 'ctx.dx_surfaces["gamma"]' in source
-    # theta is single-valued on the facet submesh: no trace restrictions.
+    # theta is single-valued on the facet submesh (no trace restriction); only
+    # the interior-facet argument q is restricted, as UFL requires.
     assert 'ctx.functions["theta"]("' not in source
-    assert 'ctx.test_functions["theta"]("' not in source
+    assert 'ctx.test_functions["theta"]("+")' in source
 
 
 def test_surface_field_boundary_condition_fails_loudly() -> None:
@@ -885,3 +942,204 @@ def test_1d_area_scaled_residual_and_point_flux(tmp_path: Path) -> None:
     reference[last_dof] += area_scale * flux
 
     np.testing.assert_allclose(assembled.array, reference, rtol=0.0, atol=1.0e-12)
+
+
+def test_override_dry_run_compiles_ufl_forms(tmp_path: Path) -> None:
+    """A returned FormBundle must contain compiled UFL forms, not bare expressions."""
+    template = '''
+import ufl
+from physim_mcp.solver.protocol import FormBundle, ResidualBlock
+
+def build_forms(ctx):
+    u = ctx.functions["c_A"]
+    v = ctx.test_functions["c_A"]
+    return FormBundle(
+        unknowns=[u],
+        residual_blocks=[ResidualBlock(unknown_name="c_A", terms=[TERMS])],
+        bcs=[],
+        entity_maps=list(ctx.entity_maps),
+        scalar_ode_blocks=[],
+        observables={},
+        conservation_terms=None,
+        custom_unverified=True,
+    )
+'''
+    unintegrated = template.replace("TERMS", "u * v")
+    first = tmp_path / "unintegrated.py"
+    digest, issues = validate_and_save_override(unintegrated, first)
+    assert digest
+    assert [issue for issue in issues if issue.code == "override_form_compile_error"]
+    assert not first.exists()
+
+    bare_coefficient = template.replace("TERMS", "u")
+    second = tmp_path / "bare.py"
+    _, bare_issues = validate_and_save_override(bare_coefficient, second)
+    assert any(issue.code == "override_form_compile_error" for issue in bare_issues)
+    assert not second.exists()
+
+    uncompilable = template.replace("TERMS", "ufl.Form([])")
+    third = tmp_path / "uncompilable.py"
+    _, compile_issues = validate_and_save_override(uncompilable, third)
+    assert any(issue.code == "override_form_compile_error" for issue in compile_issues)
+    assert not third.exists()
+
+    bad_conservation = '''
+import ufl
+from physim_mcp.solver.protocol import FormBundle, ResidualBlock
+
+def build_forms(ctx):
+    u = ctx.functions["c_A"]
+    v = ctx.test_functions["c_A"]
+    F = ufl.inner(ufl.grad(u), ufl.grad(v)) * ctx.dx_parent
+    return FormBundle(
+        unknowns=[u],
+        residual_blocks=[ResidualBlock(unknown_name="c_A", terms=[F])],
+        bcs=[],
+        entity_maps=list(ctx.entity_maps),
+        scalar_ode_blocks=[],
+        observables={},
+        conservation_terms={"bad": u * v},
+        custom_unverified=True,
+    )
+'''
+    fourth = tmp_path / "bad_conservation.py"
+    _, conservation_issues = validate_and_save_override(bad_conservation, fourth)
+    assert any(
+        issue.code == "override_form_compile_error" for issue in conservation_issues
+    )
+    assert not fourth.exists()
+
+
+def test_bulk_conservation_reaction_uses_source_subdomains(tmp_path: Path) -> None:
+    """A source active in one subdomain must not leak into the other's inventory."""
+    spec = ProjectSpec(
+        name="two-domain-bulk-source",
+        dimension=2,
+        coordinate_system="cartesian",
+        parameters=[ParameterDecl(name="k", value=2.0, unit="mol/(m^3*s)")],
+        subdomains=[
+            SubdomainSpec(name="Left", physical_tag=1),
+            SubdomainSpec(name="Right", physical_tag=2),
+        ],
+        bulk_fields=[
+            BulkFieldSpec(
+                name="c_A",
+                domains=["Left", "Right"],
+                diffusivity=0.0,
+                initial_value=1.0,
+            )
+        ],
+        rate_laws=[
+            RateLawSpec(
+                kind="bulk_source",
+                target_field="c_A",
+                domain_or_interface="Left",
+                expr="k",
+            )
+        ],
+        t_end=1.0,
+        dt=0.1,
+    )
+    source, _ = generate_weak_form_source(spec)
+    path = tmp_path / "weak_form_source.py"
+    path.write_text(source)
+
+    mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    cells = np.arange(mesh.topology.index_map(2).size_local, dtype=np.int32)
+    midpoints = dmesh.compute_midpoints(mesh, 2, cells)
+    cell_values = np.where(midpoints[:, 0] < 0.5, 1, 2).astype(np.int32)
+    cell_tags = dmesh.meshtags(mesh, 2, cells, cell_values)
+    space = fem.functionspace(mesh, ("Lagrange", 1))
+    context = FormContext(
+        mesh=mesh,
+        cell_tags=cell_tags,
+        dx_parent=ufl.Measure(
+            "dx",
+            domain=mesh,
+            subdomain_data=cell_tags,
+            metadata={"quadrature_degree": 4},
+        ),
+        ds_parent=ufl.Measure("ds", domain=mesh),
+        spaces={"c_A": space},
+        functions={"c_A": fem.Function(space)},
+        prev_functions={"c_A": fem.Function(space)},
+        test_functions={"c_A": ufl.TestFunction(space)},
+        params={"k": fem.Constant(mesh, np.float64(2.0))},
+        dt=fem.Constant(mesh, np.float64(0.1)),
+        cell_tag_ids={"Left": 1, "Right": 2},
+        facet_tag_ids={},
+    )
+    bundle = load_weak_form_module(path)(context)
+    reaction = bundle.conservation_terms["bulk_c_A_reaction"]
+    value = dolfinx.fem.assemble_scalar(dolfinx.fem.form(reaction))
+    # k=2 over the left half (area 0.5) = 1.0; the full domain would give 2.0.
+    assert value == pytest.approx(1.0, rel=1.0e-12)
+    assert value != pytest.approx(2.0, rel=1.0e-6)
+
+
+def test_surface_conservation_flux_is_inward_relative_to_surface(
+    tmp_path: Path,
+) -> None:
+    """Bulk outward flux and surface outward flux are exact opposites."""
+    spec = _two_domain_interface_spec()
+    source, _ = generate_weak_form_source(spec)
+    path = tmp_path / "weak_form_surface_flux.py"
+    path.write_text(source)
+    builder = load_weak_form_module(path)
+
+    mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    space = fem.functionspace(mesh, ("Lagrange", 1))
+    c_a = fem.Function(space)
+    c_a.x.array[:] = 1.0
+    theta = fem.Function(space)
+    theta.x.array[:] = 0.0
+    parameters = {
+        "D_A": 1.0e-9,
+        "D_s": 1.0e-12,
+        "k_ads": 1.0e-4,
+        "k_des": 1.0e-3,
+        "k_cat": 1.0e-4,
+        "Gamma_max": 1.0e-5,
+    }
+    context = FormContext(
+        mesh=mesh,
+        dx_parent=ufl.Measure("dx", domain=mesh),
+        ds_parent=ufl.Measure("ds", domain=mesh),
+        dS_interfaces={"gamma": ufl.Measure("dS", domain=mesh)},
+        dx_surfaces={"gamma": ufl.Measure("dx", domain=mesh)},
+        spaces={"c_A": space, "theta": space},
+        functions={"c_A": c_a, "theta": theta},
+        prev_functions={"c_A": fem.Function(space), "theta": fem.Function(space)},
+        test_functions={
+            "c_A": ufl.TestFunction(space),
+            "theta": ufl.TestFunction(space),
+        },
+        params={
+            name: fem.Constant(mesh, np.float64(value))
+            for name, value in parameters.items()
+        },
+        dt=fem.Constant(mesh, np.float64(0.1)),
+        coordinate_system="cartesian",
+        cell_tag_ids={"Film": 1, "Substrate": 2},
+        facet_tag_ids={"gamma": 10, "electrode": 3},
+    )
+    bundle = builder(context)
+    bulk_flux = dolfinx.fem.assemble_scalar(
+        dolfinx.fem.form(bundle.conservation_terms["bulk_c_A_flux_0"])
+    )
+    surface_flux = dolfinx.fem.assemble_scalar(
+        dolfinx.fem.form(bundle.conservation_terms["surface_theta_flux_0"])
+    )
+    assert bulk_flux > 0.0  # k_ads * c_A * (1 - theta) leaves the bulk
+    assert surface_flux == pytest.approx(-bulk_flux, rel=1.0e-12)
+
+
+def test_surface_diffusivity_rejects_parent_field_dependence() -> None:
+    """Field-dependent surface diffusion cannot be represented on the submesh."""
+    interface_spec = _two_domain_interface_spec()
+    payload = interface_spec.surface_fields[0].model_dump(mode="json")
+    payload["surface_diffusivity"] = "c_A"
+    surface_field = SurfaceFieldSpec.model_validate(payload)
+    spec = interface_spec.model_copy(update={"surface_fields": [surface_field]})
+    with pytest.raises(ValueError, match="surface-diffusion"):
+        generate_weak_form_source(spec)

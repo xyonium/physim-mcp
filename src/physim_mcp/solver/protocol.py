@@ -236,8 +236,12 @@ class FormBundle:
     region measure (or the declared ``normalization``).
 
     ``conservation_terms`` maps a diagnostic name to a UFL integral expression.
-    Boundary/interface flux entries are positive outward, so the discrete mass
-    balance is ``inventory change = dt * (reaction - sum(flux entries))``.
+    Every flux entry is the net **outward** flux for the control volume of its
+    own species, so both bulk and surface blocks satisfy the single discrete
+    balance ``delta_storage + dt * sum(flux entries) - dt * reaction == 0``.
+    A coupled interface flux ``J`` that leaves a bulk side and enters a surface
+    species is therefore ``+J`` in the bulk entry and ``-J`` in the surface
+    entry.
     ``custom_unverified`` is ``True`` for overrides that bypass the generated
     conservation bookkeeping.
     """

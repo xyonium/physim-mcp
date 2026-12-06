@@ -17,6 +17,12 @@ and the declared cross-section ``ctx.area_scale`` for 1D models.  1D
 point-bound surface species are emitted as :class:`ScalarODEBlock` closures
 instead of codim-1 facet UFL residuals.
 
+Surface-diffusion coefficients are resolved to Python floats at build time:
+FFCx cannot combine parent-mesh ``fem.Constant`` objects with a facet-submesh
+cell integral.  Such coefficients may depend on declared parameters, the surface
+species itself and facet-submesh coordinates; parent bulk/thermal dependencies
+are rejected with an actionable error.
+
 The module is import-light (stdlib + schemas); the generated code is plain UFL
 and is never imported here.
 """
@@ -86,6 +92,9 @@ class _EmitContext:
     path: str = "expression"
     side: str | None = None
     values: bool = False  # emit ``values[...]``/numeric parameter reads
+    mesh: str | None = None  # spatial-coordinate mesh expression
+    numeric_params: bool = False  # inline parameter values as floats
+    submesh_only: bool = False  # reject parent-mesh fields/coordinates
 
 
 def _format_number(value: float) -> str:
@@ -194,6 +203,7 @@ class _WeakFormGenerator:
 
         self.body: list[str] = []
         self.uses_dirichlet = False
+        self.uses_param_value = False
         self._bcs_index = 0
 
     # ------------------------------------------------------------------
@@ -294,12 +304,19 @@ class _WeakFormGenerator:
                 raise CodegenError(
                     f"coordinate {name!r} cannot be used in a 1D point rate law at {context.path}"
                 )
-            return f"ufl.SpatialCoordinate(ctx.mesh)[{_COORDINATE_INDICES[name]}]"
+            target = context.mesh or "ctx.mesh"
+            return f"ufl.SpatialCoordinate({target})[{_COORDINATE_INDICES[name]}]"
         if name in ("t", "time"):
             return f"_param_value(ctx, {_quote('t')})" if context.values else 'ctx.params["t"]'
         raise CodegenError(f"unknown symbol {name!r} referenced at {context.path}")
 
     def _bulk_value(self, name: str, context: _EmitContext) -> str:
+        if context.submesh_only:
+            raise CodegenError(
+                f"bulk/thermal field {name!r} cannot appear in a surface-diffusion "
+                f"coefficient at {context.path}: FFCx cannot mix parent-mesh "
+                "coefficients into a facet-submesh integral"
+            )
         if context.values:
             # Bare field symbols are the (single) point value; only an explicit
             # TraceExpr asks for a side-qualified value.
@@ -317,7 +334,8 @@ class _WeakFormGenerator:
         return f"ctx.functions[{_quote(name)}]"
 
     def _parameter(self, name: str, context: _EmitContext) -> str:
-        if context.values:
+        if context.values or context.numeric_params:
+            self.uses_param_value = True
             return f"_param_value(ctx, {_quote(name)})"
         return f"ctx.params[{_quote(name)}]"
 
@@ -327,12 +345,25 @@ class _WeakFormGenerator:
         if field in self._surface_by_name:
             return self._surface_value(field, context)
         if field in self.bulk_names:
+            if context.submesh_only:
+                raise CodegenError(
+                    f"trace({field!r}, {node.side!r}) cannot appear in a "
+                    f"surface-diffusion coefficient at {context.path}: FFCx cannot "
+                    "mix parent-mesh coefficients into a facet-submesh integral"
+                )
             if context.values:
                 key = f"{field}__{'plus' if side == '+' else 'minus'}"
                 return f"values[{_quote(key)}]"
             return f"ctx.functions[{_quote(field)}]({_quote(side)})"
         if field in _TEMPERATURE_ALIASES:
             if self.thermal_active:
+                if context.submesh_only:
+                    raise CodegenError(
+                        f"trace({field!r}, {node.side!r}) cannot appear in a "
+                        f"surface-diffusion coefficient at {context.path}: FFCx "
+                        "cannot mix parent-mesh coefficients into a facet-submesh "
+                        "integral"
+                    )
                 if context.values:
                     key = f"T__{'plus' if side == '+' else 'minus'}"
                     return f"values[{_quote(key)}]"
@@ -358,6 +389,13 @@ class _WeakFormGenerator:
             return "ctx.dx_parent"
         arguments = ", ".join(_quote(domain) for domain in domains)
         return f"_domain_measure(ctx, {arguments})"
+
+    def _source_measure(self, rate_law: RateLawSpec, fallback_domains: Sequence[str]) -> str:
+        """Integration measure for one rate law, mirroring the residual logic."""
+        region = rate_law.domain_or_interface
+        if region in self.subdomain_names:
+            return self._measure([region])
+        return self._measure(list(fallback_domains))
 
     def _integral(self, integrand: str, measure: str, weight: str | None = "auto") -> str:
         code = f"({integrand})"
@@ -439,11 +477,7 @@ class _WeakFormGenerator:
                 rate_law.expr,
                 _EmitContext(path=f"rate_laws[{law_index}].expr"),
             )
-            source_measure = self._measure(
-                [rate_law.domain_or_interface]
-                if rate_law.domain_or_interface in self.subdomain_names
-                else list(field.domains)
-            )
+            source_measure = self._source_measure(rate_law, field.domains)
             self._append(
                 target,
                 self._integral(f"-({self._scaled_source(rate_law, expression)}) * {test}", source_measure),
@@ -490,11 +524,7 @@ class _WeakFormGenerator:
                 ),
             )
             if rate_law.kind == "bulk_source":
-                source_measure = self._measure(
-                    [rate_law.domain_or_interface]
-                    if rate_law.domain_or_interface in self.subdomain_names
-                    else list(thermal.domains)
-                )
+                source_measure = self._source_measure(rate_law, thermal.domains)
                 self._append(
                     target,
                     self._integral(
@@ -630,15 +660,30 @@ class _WeakFormGenerator:
         coverage = field.representation == "coverage"
         gamma = self._gamma_max(field)
         scale = f"({gamma}) * " if coverage and gamma is not None else ""
+        # UFL requires the interior-facet *argument* to be restricted even when
+        # its space lives on a codim-1 submesh.  The surface species itself
+        # remains unrestricted (single-valued on the facet submesh); restricting
+        # q to the ordered plus side only selects the dof-mapping side.
+        parent_test = f"{test}(\"+\")" if interface is not None else test
 
         if not self.steady:
-            integrand = f"{scale}(({theta} - {theta_previous}) / ctx.dt) * {test}"
+            integrand = f"{scale}(({theta} - {theta_previous}) / ctx.dt) * {parent_test}"
             self._append(target, self._integral(integrand, measure), guard="not ctx.is_steady")
 
         if not _source_zero(field.surface_diffusivity):
+            # FFCx cannot combine parent-mesh Constants with a facet-submesh
+            # cell integral, so the surface diffusivity is evaluated at build
+            # time (parameters become Python floats; coordinates use the
+            # facet-submesh geometry).  Parent bulk/thermal dependencies are
+            # rejected with an actionable error.
             diffusivity = self._emit(
                 field.surface_diffusivity,
-                _EmitContext(path=f"surface_fields[{index}].surface_diffusivity"),
+                _EmitContext(
+                    path=f"surface_fields[{index}].surface_diffusivity",
+                    mesh=f"ctx.submeshes[{_quote(field.interface)}]",
+                    numeric_params=True,
+                    submesh_only=True,
+                ),
             )
             diffusion = f"ufl.inner(({diffusivity}) * ufl.grad({theta}), ufl.grad({test}))"
             weight = self._surface_weight(field.interface)
@@ -660,7 +705,7 @@ class _WeakFormGenerator:
             self._append(
                 target,
                 self._integral(
-                    f"-{scale}({self._scaled_source(rate_law, expression)}) * {test}",
+                    f"-{scale}({self._scaled_source(rate_law, expression)}) * {parent_test}",
                     measure,
                 ),
             )
@@ -672,7 +717,7 @@ class _WeakFormGenerator:
             )
             self._append(
                 target,
-                self._integral(f"-({self._scaled_source(rate_law, expression)}) * {test}", measure),
+                self._integral(f"-({self._scaled_source(rate_law, expression)}) * {parent_test}", measure),
             )
         return target
 
@@ -927,19 +972,25 @@ class _WeakFormGenerator:
                 f"{self._integral(f'ctx.functions[{_quote(name)}]', measure, weight=weight)}"
             )
 
-            sources: list[str] = []
+            reaction_terms: list[str] = []
             for law_index, rate_law in enumerate(self.spec.rate_laws):
                 if rate_law.kind == "bulk_source" and rate_law.target_field == name:
                     expression = self._emit(
                         rate_law.expr,
                         _EmitContext(path=f"rate_laws[{law_index}].expr"),
                     )
-                    sources.append(self._scaled_source(rate_law, expression))
-            if sources:
-                total = " + ".join(f"({source})" for source in sources)
+                    law_measure = self._source_measure(rate_law, field.domains)
+                    reaction_terms.append(
+                        self._integral(
+                            self._scaled_source(rate_law, expression),
+                            law_measure,
+                            weight=weight,
+                        )
+                    )
+            if reaction_terms:
                 self.body.append(
                     f"    conservation[{_quote(f'bulk_{name}_reaction')}] = "
-                    f"{self._integral(total, measure, weight=weight)}"
+                    + " + ".join(reaction_terms)
                 )
 
             for law_index, rate_law in enumerate(self.spec.rate_laws):
@@ -1017,7 +1068,7 @@ class _WeakFormGenerator:
                 )
                 self.body.append(
                     f"    conservation[{_quote(f'surface_{name}_flux_{law_index}')}] = "
-                    f"{self._integral(self._scaled_source(rate_law, expression), measure, weight=weight)}"
+                    f"{self._integral(f'-({self._scaled_source(rate_law, expression)})', measure, weight=weight)}"
                 )
         return True
 
@@ -1080,7 +1131,7 @@ class _WeakFormGenerator:
                 "",
             ]
         )
-        if self.is_1d and self.surface_fields:
+        if self.uses_param_value or (self.is_1d and self.surface_fields):
             lines.extend(
                 [
                     "def _param_value(ctx, name):",
