@@ -19,6 +19,10 @@ ENV_DIR="${TOOLCHAIN_DIR}/envs/physim"
 ENV_PYTHON="${ENV_DIR}/bin/python"
 MAMBA_BIN="${BIN_DIR}/micromamba"
 
+# Local shared-memory compatibility shim (see ensure_shm_shim).
+SHM_SRC="${TOOLCHAIN_DIR}/lib/physim_shm.c"
+SHM_LIB="${ENV_DIR}/lib/libphysim_shm.so"
+
 # Keep micromamba state (package cache, sharded-repodata cache, lock files) local
 # to the repo so the bootstrap also works where $HOME is not writable.
 export MAMBA_ROOT_PREFIX="${TOOLCHAIN_DIR}/mamba"
@@ -180,6 +184,245 @@ sys.exit(0 if root in source.parents else 1)
   "${ENV_PYTHON}" -m pip install --no-cache-dir --no-build-isolation --no-deps -e "${REPO_ROOT}"
 }
 
+ensure_shm_shim() {
+  # Some sandboxes (and containers with a read-only /dev/shm) deny POSIX shared
+  # memory, which aborts MPI startup and Mesa's off-screen rendering. The shim
+  # redirects shm_open/shm_unlink to /tmp when /dev/shm is not writable and is a
+  # no-op passthrough elsewhere.
+  local cc="${ENV_DIR}/bin/x86_64-conda-linux-gnu-gcc"
+  local tmp_src
+  mkdir -p "${TOOLCHAIN_DIR}/lib" "${ENV_DIR}/lib"
+  tmp_src="$(mktemp "${TOOLCHAIN_DIR}/lib/physim_shm.XXXXXX.c")"
+  cat >"${tmp_src}" <<'EOF'
+/* Redirect POSIX shared memory to /tmp when /dev/shm is not writable. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define SHM_DIR "/dev/shm"
+#define FALLBACK_PREFIX "/tmp/.physim_shm_"
+
+static int fallback = -1;
+
+static int probe_shm(void)
+{
+    char path[] = SHM_DIR "/.physim_probe_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return 1;
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+static int use_fallback(void)
+{
+    if (fallback < 0)
+        fallback = probe_shm();
+    return fallback;
+}
+
+static void fallback_path(const char *name, char *out, size_t out_len)
+{
+    const size_t plen = sizeof(FALLBACK_PREFIX) - 1;
+    size_t i;
+    if (out_len <= plen) {
+        if (out_len > 0)
+            out[0] = '\0';
+        return;
+    }
+    memcpy(out, FALLBACK_PREFIX, plen);
+    i = plen;
+    if (name != NULL) {
+        while (*name == '/')
+            name++;
+        for (; *name != '\0' && i + 1 < out_len; ++name) {
+            char c = *name;
+            out[i++] = (c == '/') ? '_' : c;
+        }
+    }
+    out[i] = '\0';
+}
+
+int shm_open(const char *name, int oflag, mode_t mode)
+{
+    static int (*real_shm_open)(const char *, int, mode_t);
+    if (use_fallback()) {
+        char path[4096];
+        fallback_path(name, path, sizeof path);
+        return open(path, oflag | O_CLOEXEC, mode);
+    }
+    if (real_shm_open == NULL)
+        real_shm_open = (int (*)(const char *, int, mode_t))dlsym(RTLD_NEXT, "shm_open");
+    if (real_shm_open == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_shm_open(name, oflag, mode);
+}
+
+int shm_unlink(const char *name)
+{
+    static int (*real_shm_unlink)(const char *);
+    if (use_fallback()) {
+        char path[4096];
+        fallback_path(name, path, sizeof path);
+        return unlink(path);
+    }
+    if (real_shm_unlink == NULL)
+        real_shm_unlink = (int (*)(const char *))dlsym(RTLD_NEXT, "shm_unlink");
+    if (real_shm_unlink == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_shm_unlink(name);
+}
+EOF
+  if [[ -f "${SHM_LIB}" ]] && cmp -s "${tmp_src}" "${SHM_SRC}"; then
+    rm -f "${tmp_src}"
+    log "shared-memory shim already built: ${SHM_LIB}"
+    return
+  fi
+  mv "${tmp_src}" "${SHM_SRC}"
+  if [[ ! -x "${cc}" ]]; then
+    cc="$(command -v gcc || true)"
+    [[ -n "${cc}" ]] || die "no C compiler available to build the shared-memory shim"
+  fi
+  "${cc}" -shared -fPIC -O2 -o "${SHM_LIB}" "${SHM_SRC}" -ldl
+  log "built shared-memory shim: ${SHM_LIB}"
+}
+
+ensure_sitecustomize() {
+  # sitecustomize is imported by every Python process started from this env. It
+  # preloads the shim for child processes and re-execs once with LD_PRELOAD when
+  # /dev/shm is not writable (ctypes.RTLD_GLOBAL alone cannot interpose libc,
+  # which is always earlier in the global symbol scope), and it redirects Mesa /
+  # Matplotlib caches to writable directories.
+  local site_packages tmp_file
+  site_packages="$("${ENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+  tmp_file="$(mktemp "${TOOLCHAIN_DIR}/sitecustomize.XXXXXX.py")"
+  cat >"${tmp_file}" <<'EOF'
+"""PhySim-MCP runtime compatibility shims (installed by scripts/bootstrap_toolchain.sh).
+
+* Works around POSIX shared memory being unavailable (for example in a
+  workspace-restricted sandbox where /dev/shm is not writable): a small
+  LD_PRELOAD library redirects shm_open/shm_unlink to /tmp.
+* Points Mesa, Matplotlib, and Python caches at writable fallback directories
+  under /tmp/physim_runtime_<uid>.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+_LIB = Path(sys.prefix) / "lib" / "libphysim_shm.so"
+_REEXEC_FLAG = "PHYSIM_SHM_REEXEC"
+
+
+def _shared_memory_writable() -> bool:
+    try:
+        fd, path = tempfile.mkstemp(prefix=".physim_probe-", dir="/dev/shm")
+    except OSError:
+        return False
+    os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return True
+
+
+def _preload_active() -> bool:
+    entries = re.split(r"[\s:]+", os.environ.get("LD_PRELOAD", ""))
+    return str(_LIB) in entries
+
+
+def _activate_shm_shim() -> None:
+    if not _LIB.is_file() or _shared_memory_writable() or _preload_active():
+        return
+    os.environ["LD_PRELOAD"] = f"{_LIB} {os.environ.get('LD_PRELOAD', '')}".strip()
+    if os.environ.get(_REEXEC_FLAG) == "1":
+        return
+    try:
+        raw = Path("/proc/self/cmdline").read_bytes()
+    except OSError:
+        return
+    argv = [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
+    if not argv:
+        return
+    env = dict(os.environ)
+    env[_REEXEC_FLAG] = "1"
+    try:
+        os.execve(sys.executable, argv, env)
+    except OSError:
+        pass
+
+
+def _writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".physim_probe-"):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def _configure_runtime_dirs() -> None:
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = 0
+    root = Path(tempfile.gettempdir()) / f"physim_runtime_{uid}"
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+    def ensure(variable: str, default: Path | None, subdir: str) -> None:
+        current = os.environ.get(variable)
+        if current and _writable_dir(Path(current)):
+            return
+        if not current and default is not None and _writable_dir(default):
+            os.environ[variable] = str(default)
+            return
+        fallback = root / subdir
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.environ[variable] = str(fallback)
+
+    home = Path(os.path.expanduser("~"))
+    ensure("XDG_RUNTIME_DIR", Path("/run/user") / str(uid), "runtime")
+    ensure("XDG_CACHE_HOME", home / ".cache", "cache")
+    cache_home = Path(os.environ["XDG_CACHE_HOME"])
+    ensure("MESA_SHADER_CACHE_DIR", cache_home / "mesa_shader_cache", "mesa")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    ensure("MPLCONFIGDIR", config_home / "matplotlib", "matplotlib")
+
+
+_configure_runtime_dirs()
+os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
+os.environ.setdefault("MPLBACKEND", "Agg")
+_activate_shm_shim()
+EOF
+  if cmp -s "${tmp_file}" "${site_packages}/sitecustomize.py" 2>/dev/null; then
+    rm -f "${tmp_file}"
+    log "runtime shim already installed: ${site_packages}/sitecustomize.py"
+    return
+  fi
+  mv "${tmp_file}" "${site_packages}/sitecustomize.py"
+  log "installed runtime shim: ${site_packages}/sitecustomize.py"
+}
+
 ensure_solidcraft_cli() {
   if [[ -x "${SOLIDCRAFT_BIN}" ]] && "${SOLIDCRAFT_BIN}" --version >/dev/null 2>&1; then
     log "solidcraft-cli already installed: $("${SOLIDCRAFT_BIN}" --version | head -n 1)"
@@ -241,6 +484,7 @@ PY
 
   if ! "${ENV_PYTHON}" - <<'PY'
 import dolfinx
+import dolfinx.fem.petsc  # noqa: F401  (explicit submodule in DOLFINx >= 0.10)
 import dolfinx.io.gmsh  # noqa: F401  (DOLFINx >= 0.10 Gmsh reader)
 from packaging.version import Version
 
@@ -251,7 +495,7 @@ assert hasattr(dolfinx.mesh, "create_submesh")
 print(f"dolfinx {dolfinx.__version__} OK")
 PY
   then
-    die "DOLFINx check failed. If MPI aborted with a shared-memory error, /dev/shm must be writable (containers: --shm-size=1g)."
+    die "DOLFINx check failed. If MPI aborted with a shared-memory error, /dev/shm must be writable or the local shm shim must be functional."
   fi
 
   if ! "${ENV_PYTHON}" - <<'PY'
@@ -285,6 +529,8 @@ main() {
   ensure_conda_env
   ensure_pip_packages
   ensure_editable_install
+  ensure_shm_shim
+  ensure_sitecustomize
   ensure_solidcraft_cli
   ensure_headless_activation
   verify_toolchain

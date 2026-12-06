@@ -1,6 +1,7 @@
 import subprocess
 from packaging.version import Version
 import dolfinx
+import dolfinx.fem.petsc
 import dolfinx.io.gmsh
 import gmsh
 import sympy
