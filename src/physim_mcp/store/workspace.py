@@ -24,6 +24,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from physim_mcp.schemas.artifacts import (
+    GateApproval,
     ProjectRecord,
     WorkflowStage,
     coerce_stage,
@@ -178,6 +179,28 @@ def _deep_merge(base: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any
 def _normalise_spec_patch(patch: Mapping[str, Any]) -> dict[str, Any]:
     """Map accepted key aliases onto their canonical field names."""
     return {_SPEC_FIELD_ALIASES.get(str(key), str(key)): value for key, value in patch.items()}
+
+
+def _approval_has_evidence(
+    approval: GateApproval | None,
+    expected: Mapping[str, str],
+    required: tuple[str, ...],
+) -> bool:
+    """True when an approval records the *new* hashes for the changed content.
+
+    Used only for same-save re-approvals (e.g. ``symbolic_confirm`` writing a new
+    ``weak_form_hash`` and the Gate A approval atomically): an old approval whose
+    recorded hash differs is stale and is cleared by ``invalidate_downstream``.
+    Any recorded hash that disagrees disqualifies the approval, and every field
+    in ``required`` (the hashes that actually changed) must be recorded.
+    """
+    if approval is None or not approval.approved:
+        return False
+    for name, value in expected.items():
+        actual = getattr(approval, name)
+        if actual is not None and actual != value:
+            return False
+    return all(getattr(approval, name) is not None for name in required)
 
 
 class WorkspaceStore:
@@ -359,7 +382,24 @@ class WorkspaceStore:
         return records
 
     def save_project(self, record: ProjectRecord, expected_revision: int) -> ProjectRecord:
-        """Persist ``record`` iff the on-disk revision equals ``expected_revision``."""
+        """Persist ``record`` iff the on-disk revision equals ``expected_revision``.
+
+        ``save_project`` is the generic write path, so it re-establishes the
+        store's invariants that ``update_spec`` already enforces: the
+        ``spec_hash`` is recomputed from ``record.spec`` and the record mirrors
+        (``name``/``domain``/``dimension``/``coordinate_system``) are synced.
+        Any upstream mutation relative to disk rewinds the workflow and clears
+        the now-stale confirmation(s):
+
+        * spec changed → ``invalidate_downstream(..., DRAFT)``;
+        * ``weak_form_hash`` changed → rewind from ``EQUATION_REVIEW``;
+        * ``geometry_hash`` changed → rewind from ``GEOMETRY_READY``;
+        * ``mesh_hash`` changed → rewind from ``MESH_BC_REVIEW``.
+
+        A gate approval recorded *in the same save* for the new hash is honoured
+        (that is exactly what ``symbolic_confirm``/``geometry_confirm`` do); an
+        approval holding a stale hash is cleared.
+        """
         if not isinstance(record, ProjectRecord):
             raise TypeError(f"save_project() expects a ProjectRecord, got {type(record).__name__}")
         project_id = record.project_id
@@ -378,6 +418,78 @@ class WorkspaceStore:
             updated = record.model_copy(deep=True)
             updated.project_id = project_id
             updated.created_at = on_disk.created_at
+
+            # --- re-establish spec/hash invariants ---------------------------
+            new_spec_hash = hash_canonical(updated.spec)
+            spec_changed = (
+                new_spec_hash != on_disk.spec_hash or updated.spec_hash != on_disk.spec_hash
+            )
+            updated.spec_hash = new_spec_hash
+            updated.name = updated.spec.name or updated.name
+            updated.domain = updated.spec.domain
+            updated.dimension = updated.spec.dimension
+            updated.coordinate_system = updated.spec.coordinate_system
+
+            weak_form_changed = updated.weak_form_hash != on_disk.weak_form_hash
+            geometry_changed = updated.geometry_hash != on_disk.geometry_hash
+            mesh_changed = updated.mesh_hash != on_disk.mesh_hash
+
+            fresh_gate_a: GateApproval | None = None
+            fresh_gate_b: GateApproval | None = None
+            if spec_changed:
+                # Upstream spec mutation invalidates both confirmations.
+                if updated.weak_form_hash == on_disk.weak_form_hash:
+                    updated.weak_form_hash = ""
+                if updated.symbolic is not None and updated.symbolic.spec_hash != new_spec_hash:
+                    updated.symbolic = None
+                self.invalidate_downstream(updated, WorkflowStage.DRAFT)
+            else:
+                if weak_form_changed:
+                    if updated.gate_a_approved and _approval_has_evidence(
+                        updated.gate_a_approval,
+                        {"spec_hash": new_spec_hash, "weak_form_hash": updated.weak_form_hash},
+                        ("weak_form_hash",),
+                    ):
+                        fresh_gate_a = updated.gate_a_approval
+                    self.invalidate_downstream(updated, WorkflowStage.EQUATION_REVIEW)
+                if geometry_changed or mesh_changed:
+                    required: tuple[str, ...] = tuple(
+                        name
+                        for name, changed in (
+                            ("geometry_hash", geometry_changed),
+                            ("mesh_hash", mesh_changed),
+                        )
+                        if changed
+                    )
+                    if (
+                        not weak_form_changed
+                        and updated.gate_b_approved
+                        and _approval_has_evidence(
+                            updated.gate_b_approval,
+                            {"geometry_hash": updated.geometry_hash, "mesh_hash": updated.mesh_hash},
+                            required,
+                        )
+                    ):
+                        fresh_gate_b = updated.gate_b_approval
+                    rewind = (
+                        WorkflowStage.GEOMETRY_READY
+                        if geometry_changed
+                        else WorkflowStage.MESH_BC_REVIEW
+                    )
+                    self.invalidate_downstream(updated, rewind)
+
+            if fresh_gate_a is not None:
+                updated.gate_a_approved = True
+                updated.gate_a_approval = fresh_gate_a
+                # A same-save re-approval *is* the confirmation step: keep the
+                # workflow at (at least) EQUATION_CONFIRMED rather than the
+                # conservative rewind we applied for the hash change.
+                updated.stage = max(updated.stage, WorkflowStage.EQUATION_CONFIRMED)
+            if fresh_gate_b is not None:
+                updated.gate_b_approved = True
+                updated.gate_b_approval = fresh_gate_b
+                updated.stage = max(updated.stage, WorkflowStage.READY_TO_SOLVE)
+
             updated.updated_at = utcnow()
             updated.revision = on_disk.revision + 1
             write_json_atomic(project_dir / PROJECT_FILE, updated)

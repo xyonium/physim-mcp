@@ -243,6 +243,9 @@ def test_expr_infix_serialization_and_roundtrip():
     assert expr_to_infix(parse_expr("-Ea / (R_gas * T)")) == "-Ea * (R_gas * T) ** -1"
     assert expr_to_infix(parse_expr("trace(c_A, '+')")) == "trace(c_A, '+')"
     assert expr_to_infix(parse_expr("min(a, b)")) == "min(a, b)"
+    assert expr_to_infix(parse_expr("(-2) ** 2")) == "(-2) ** 2"
+    assert expr_to_infix(parse_expr("(a ** 2) ** 3")) == "(a ** 2) ** 3"
+    assert expr_to_infix(parse_expr("a ** (b ** c)")) == "a ** (b ** c)"
 
     for source in (
         BRIEF_EXPR,
@@ -253,6 +256,10 @@ def test_expr_infix_serialization_and_roundtrip():
         "a ** 2 / b",
         "sqrt(D_A) + sin(theta)",
         "-Ea / (R_gas * T)",
+        "(-2) ** 2",
+        "(a ** 2) ** 3",
+        "a ** (b ** c)",
+        "2 ** -1",
     ):
         original = parse_expr(source)
         assert hash_canonical(parse_expr(expr_to_infix(original))) == hash_canonical(original), source
@@ -274,7 +281,8 @@ def test_expr_whitelisted_functions_parse():
         "max",
     }
     for func in sorted(ALLOWED_FUNCTIONS):
-        expr = parse_expr(f"{func}(x)")
+        arguments = "x, y" if func in {"min", "max"} else "x"
+        expr = parse_expr(f"{func}({arguments})")
         assert isinstance(expr, CallExpr)
         assert expr.func == func
     assert parse_expr("min(a, b, 3)").args[-1] == ConstExpr(value=3.0)
@@ -304,7 +312,10 @@ def test_expr_whitelisted_functions_parse():
         "exp(*args)",
         "exp()",
         "exp(a, b)",
+        "abs(a, b)",
         "min()",
+        "min(x)",
+        "max(x)",
         "trace(c_A)",
         "trace(c_A, 'x')",
         "trace(c_A + 1, '+')",
@@ -345,6 +356,85 @@ def test_parse_expr_rejects_overlong_and_deep_expressions():
         parse_expr("1e400")  # non-finite float literal
     with pytest.raises(TypeError):
         parse_expr(123)  # type: ignore[arg-type]
+
+
+def test_call_expr_enforces_allowlist_and_arity_on_typed_input():
+    x = SymbolExpr(name="x")
+    y = SymbolExpr(name="y")
+
+    # Direct constructors cannot smuggle in an arbitrary function.
+    with pytest.raises(ValidationError):
+        CallExpr(func="eval", args=[x])
+    with pytest.raises(ValidationError):
+        CallExpr(func="__import__", args=[x])
+    # Arity is part of the node contract, not just the parser contract.
+    with pytest.raises(ValidationError):
+        CallExpr(func="exp", args=[])
+    with pytest.raises(ValidationError):
+        CallExpr(func="exp", args=[x, y])
+    with pytest.raises(ValidationError):
+        CallExpr(func="min", args=[x])
+    assert CallExpr(func="exp", args=[x]).func == "exp"
+    assert len(CallExpr(func="min", args=[x, y]).args) == 2
+
+    # Builders go through the same model validation.
+    assert call("sqrt", x) == CallExpr(func="sqrt", args=[x])
+    with pytest.raises(ValidationError):
+        call("eval", x)
+    with pytest.raises(ValidationError):
+        call("sin", x, y)
+
+    # Raw mappings are validated by the discriminated union (no parser bypass).
+    eval_payload = {"kind": "call", "func": "eval", "args": [{"kind": "symbol", "name": "x"}]}
+    with pytest.raises(ValidationError):
+        ExprAdapter.validate_python(eval_payload)
+    with pytest.raises(ValidationError):
+        coerce_expr(eval_payload)
+    with pytest.raises(ValidationError):
+        ExprAdapter.validate_python({"kind": "call", "func": "exp", "args": []})
+    with pytest.raises(ValidationError):
+        ExprAdapter.validate_python(
+            {"kind": "call", "func": "max", "args": [{"kind": "symbol", "name": "x"}]}
+        )
+    valid_payload = {
+        "kind": "call",
+        "func": "min",
+        "args": [{"kind": "symbol", "name": "x"}, {"kind": "const", "value": 2}],
+    }
+    assert coerce_expr(valid_payload) == parse_expr("min(x, 2)")
+
+    # ...including through ProjectSpec construction and JSON payloads.
+    def spec_payload(expr_payload: dict) -> dict:
+        return {
+            "dimension": 2,
+            "bulk_fields": [{"name": "c_A", "diffusivity": expr_payload}],
+        }
+
+    with pytest.raises(ValidationError):
+        ProjectSpec.model_validate(spec_payload(eval_payload))
+    with pytest.raises(ValidationError):
+        ProjectSpec.model_validate_json(json.dumps(spec_payload(eval_payload)))
+    with pytest.raises(ValidationError):
+        ProjectSpec.model_validate(
+            spec_payload({"kind": "call", "func": "log", "args": []})
+        )
+    accepted = ProjectSpec.model_validate(spec_payload(valid_payload))
+    assert accepted.bulk_fields[0].diffusivity == parse_expr("min(x, 2)")
+
+
+def test_expr_union_is_discriminated_by_kind():
+    with pytest.raises(ValidationError) as invalid_tag:
+        ExprAdapter.validate_python({"kind": "bogus", "args": []})
+    error_types = {error["type"] for error in invalid_tag.value.errors()}
+    assert "union_tag_invalid" in error_types
+
+    with pytest.raises(ValidationError) as missing_tag:
+        ExprAdapter.validate_python({"value": 1.0})
+    assert {error["type"] for error in missing_tag.value.errors()} == {"union_tag_not_found"}
+
+    # The discriminator is declared on the type annotation itself.
+    metadata = getattr(Expr, "__metadata__", ())
+    assert any(getattr(item, "discriminator", None) == "kind" for item in metadata)
 
 
 def test_expr_models_validate_literals_and_identifiers():
@@ -999,6 +1089,175 @@ def test_invalidate_downstream_does_not_persist(tmp_path):
     store.invalidate_downstream(rec, WorkflowStage.DRAFT)
     assert rec.stage is WorkflowStage.DRAFT
     assert store.get_project(rec.project_id).stage is WorkflowStage.READY_TO_SOLVE
+
+
+def _seed_approved_project(store: WorkspaceStore, name: str = "mutations") -> ProjectRecord:
+    """Create a READY_TO_SOLVE project with consistent hashes and both gates."""
+    rec = store.create_project(name)
+    rec.weak_form_hash = "wf1"
+    rec.geometry_hash = "geo1"
+    rec.mesh_hash = "mesh1"
+    rec = store.save_project(rec, expected_revision=rec.revision)  # hash writes rewind stage
+
+    rec.stage = WorkflowStage.READY_TO_SOLVE
+    rec.gate_a_approved = True
+    rec.gate_a_approval = GateApproval(gate="A", spec_hash=rec.spec_hash, weak_form_hash="wf1")
+    rec.gate_b_approved = True
+    rec.gate_b_approval = GateApproval(gate="B", geometry_hash="geo1", mesh_hash="mesh1")
+    rec = store.save_project(rec, expected_revision=rec.revision)
+    assert rec.stage is WorkflowStage.READY_TO_SOLVE
+    assert rec.gate_a_approved and rec.gate_b_approved
+    return rec
+
+
+def test_save_project_rehashes_and_invalidates_directly_mutated_spec(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+
+    stale = store.get_project(seeded.project_id)
+    stale.spec.default_zero_flux = True
+    stale.spec.dimension = 2
+    stale.spec.coordinate_system = "planar"
+    stale.notes = "spec mutated behind update_spec"
+    saved = store.save_project(stale, expected_revision=stale.revision)
+
+    expected_hash = hash_canonical(saved.spec)
+    assert saved.spec_hash == expected_hash
+    assert expected_hash != seeded.spec_hash
+    assert saved.dimension == 2
+    assert saved.coordinate_system == "planar"
+    assert saved.stage is WorkflowStage.DRAFT
+    assert saved.gate_a_approved is False and saved.gate_a_approval is None
+    assert saved.gate_b_approved is False and saved.gate_b_approval is None
+    assert saved.weak_form_hash == ""  # stale weak form is dropped
+
+    # The caller's in-memory record is never mutated...
+    assert stale.revision == seeded.revision
+    assert stale.stage is WorkflowStage.READY_TO_SOLVE
+    assert stale.gate_a_approved is True and stale.gate_b_approved is True
+    # ...and the persisted record is internally consistent.
+    on_disk = store.get_project(seeded.project_id)
+    assert on_disk.spec_hash == expected_hash
+    assert on_disk.stage is WorkflowStage.DRAFT
+    assert on_disk.notes == "spec mutated behind update_spec"
+
+
+def test_save_project_treats_tampered_spec_hash_as_spec_change(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    tampered = store.get_project(seeded.project_id)
+    tampered.spec_hash = "0" * 64
+    saved = store.save_project(tampered, expected_revision=tampered.revision)
+    assert saved.spec_hash == hash_canonical(saved.spec)
+    assert saved.stage is WorkflowStage.DRAFT
+    assert saved.gate_a_approved is False and saved.gate_b_approved is False
+
+
+def test_save_project_invalidates_gate_a_when_weak_form_changes(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    mutated = store.get_project(seeded.project_id)
+    mutated.weak_form_hash = "wf2"
+    saved = store.save_project(mutated, expected_revision=mutated.revision)
+
+    assert saved.weak_form_hash == "wf2"
+    assert saved.stage is WorkflowStage.EQUATION_REVIEW
+    assert saved.gate_a_approved is False and saved.gate_a_approval is None
+    assert saved.gate_b_approved is False and saved.gate_b_approval is None
+
+
+def test_save_project_keeps_same_save_gate_a_reapproval(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    confirmed = store.get_project(seeded.project_id)
+    confirmed.weak_form_hash = "wf2"
+    confirmed.stage = WorkflowStage.EQUATION_CONFIRMED
+    confirmed.gate_a_approved = True
+    confirmed.gate_a_approval = GateApproval(
+        gate="A",
+        note="re-approved in the same CAS write",
+        spec_hash=confirmed.spec_hash,
+        weak_form_hash="wf2",
+    )
+    saved = store.save_project(confirmed, expected_revision=confirmed.revision)
+
+    assert saved.weak_form_hash == "wf2"
+    assert saved.stage is WorkflowStage.EQUATION_CONFIRMED
+    assert saved.gate_a_approved is True
+    assert saved.gate_a_approval.note == "re-approved in the same CAS write"
+    # A changed weak form still invalidates the (stale) Gate B confirmation.
+    assert saved.gate_b_approved is False and saved.gate_b_approval is None
+
+
+def test_save_project_does_not_resurrect_unapproved_gate(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    mutated = store.get_project(seeded.project_id)
+    mutated.weak_form_hash = "wf2"
+    mutated.gate_a_approved = False
+    mutated.gate_a_approval = GateApproval(
+        gate="A", spec_hash=mutated.spec_hash, weak_form_hash="wf2"
+    )
+    saved = store.save_project(mutated, expected_revision=mutated.revision)
+    assert saved.gate_a_approved is False
+    assert saved.gate_a_approval is None
+
+
+def test_save_project_invalidates_gate_b_when_geometry_changes(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    mutated = store.get_project(seeded.project_id)
+    mutated.geometry_hash = "geo2"
+    saved = store.save_project(mutated, expected_revision=mutated.revision)
+
+    assert saved.stage is WorkflowStage.GEOMETRY_READY
+    assert saved.gate_a_approved is True and saved.gate_a_approval is not None
+    assert saved.gate_b_approved is False and saved.gate_b_approval is None
+
+
+def test_save_project_invalidates_gate_b_when_mesh_changes(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    mutated = store.get_project(seeded.project_id)
+    mutated.mesh_hash = "mesh2"
+    saved = store.save_project(mutated, expected_revision=mutated.revision)
+
+    assert saved.stage is WorkflowStage.MESH_BC_REVIEW
+    assert saved.gate_a_approved is True and saved.gate_a_approval is not None
+    assert saved.gate_b_approved is False and saved.gate_b_approval is None
+
+
+def test_save_project_keeps_same_save_gate_b_reapproval(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    confirmed = store.get_project(seeded.project_id)
+    confirmed.geometry_hash = "geo2"
+    confirmed.stage = WorkflowStage.READY_TO_SOLVE
+    confirmed.gate_b_approved = True
+    confirmed.gate_b_approval = GateApproval(
+        gate="B",
+        note="fresh mesh approval",
+        geometry_hash="geo2",
+        mesh_hash="mesh1",
+    )
+    saved = store.save_project(confirmed, expected_revision=confirmed.revision)
+
+    assert saved.stage is WorkflowStage.READY_TO_SOLVE
+    assert saved.gate_a_approved is True
+    assert saved.gate_b_approved is True
+    assert saved.gate_b_approval.note == "fresh mesh approval"
+
+
+def test_save_project_without_hash_changes_keeps_approvals(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    seeded = _seed_approved_project(store)
+    unchanged = store.get_project(seeded.project_id)
+    unchanged.notes = "just a note"
+    saved = store.save_project(unchanged, expected_revision=unchanged.revision)
+    assert saved.stage is WorkflowStage.READY_TO_SOLVE
+    assert saved.gate_a_approved is True and saved.gate_a_approval is not None
+    assert saved.gate_b_approved is True and saved.gate_b_approval is not None
+    assert saved.spec_hash == seeded.spec_hash
 
 
 def test_update_spec_merges_nested_patch_and_recomputes_hash(tmp_path):

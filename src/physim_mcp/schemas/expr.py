@@ -37,7 +37,6 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
-    Tag,
     TypeAdapter,
     field_validator,
     model_validator,
@@ -268,7 +267,13 @@ class PowExpr(ExprBase):
 
 
 class CallExpr(ExprBase):
-    """A call to one of :data:`ALLOWED_FUNCTIONS` (or another registered func)."""
+    """A call to one of :data:`ALLOWED_FUNCTIONS` with a fixed/validated arity.
+
+    The allowlist and arity are enforced on the node itself (not only in
+    :func:`parse_expr`) so that typed input – direct constructors, builders, raw
+    JSON mappings, or ``ProjectSpec`` payloads – can never smuggle an arbitrary
+    function call into the IR.
+    """
 
     kind: Literal["call"] = "call"
     func: str
@@ -277,12 +282,26 @@ class CallExpr(ExprBase):
     @field_validator("func")
     @classmethod
     def _validate_func(cls, value: str) -> str:
-        return _validate_identifier(value, what="call target")
+        value = _validate_identifier(value, what="call target")
+        if value not in ALLOWED_FUNCTIONS:
+            raise ValueError(f"disallowed function: {value!r} is not in ALLOWED_FUNCTIONS")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_arity(self) -> "CallExpr":
+        if self.func in _VARIADIC_FUNCTIONS:
+            if len(self.args) < 2:
+                raise ValueError(
+                    f"disallowed call: {self.func}() requires at least 2 arguments, got {len(self.args)}"
+                )
+        elif len(self.args) != 1:
+            raise ValueError(f"disallowed call: {self.func}() expects exactly 1 argument, got {len(self.args)}")
+        return self
 
 
 Expr: TypeAlias = Annotated[
     Union[ConstExpr, SymbolExpr, TraceExpr, AddExpr, MulExpr, PowExpr, CallExpr],
-    Tag("kind"),
+    Field(discriminator="kind"),
 ]
 
 for _model in (AddExpr, MulExpr, PowExpr, CallExpr):
@@ -522,8 +541,8 @@ class _ExprParser:
             raise ValueError(f"disallowed function: {name!r}")
         args = [self.parse(arg, depth + 1) for arg in node.args]
         if name in _VARIADIC_FUNCTIONS:
-            if not args:
-                raise ValueError(f"disallowed call: {name}() requires at least one argument")
+            if len(args) < 2:
+                raise ValueError(f"disallowed call: {name}() requires at least 2 arguments, got {len(args)}")
         elif name in _UNARY_FUNCTIONS:
             if len(args) != 1:
                 raise ValueError(f"disallowed call: {name}() expects exactly 1 argument, got {len(args)}")
@@ -659,7 +678,12 @@ def _infix(expr: "Expr", parent_precedence: int = 0) -> str:
         rendered = ", ".join(_infix(arg) for arg in expr.args)  # type: ignore[attr-defined]
         return f"{expr.func}({rendered})"  # type: ignore[attr-defined]
     if kind == "pow":
-        base = _infix(expr.base, 3)  # type: ignore[attr-defined]
+        base_expr = expr.base  # type: ignore[attr-defined]
+        if base_expr.kind == "const" and base_expr.value < 0:  # type: ignore[attr-defined]
+            # ``-2 ** 2`` parses as ``-(2 ** 2)``; keep the negative base atomic.
+            base = f"({_format_number(base_expr.value)})"  # type: ignore[attr-defined]
+        else:
+            base = _infix(base_expr, 4)
         exponent = _infix(expr.exponent, 4)  # type: ignore[attr-defined]
         return _parenthesise(f"{base} ** {exponent}", 3, parent_precedence)
     if kind == "mul":
