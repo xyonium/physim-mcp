@@ -275,6 +275,32 @@ printf '%s\n' \
   | /home/eli/chat/physim-mcp/.toolchain/envs/physim/bin/physim-mcp
 ```
 
+### Cursor
+
+Project-scoped `.cursor/mcp.json` (identical shape to Claude Code, minus the
+`type` field):
+
+```json
+{
+  "mcpServers": {
+    "physim": {
+      "command": "/home/eli/chat/physim-mcp/.toolchain/envs/physim/bin/physim-mcp",
+      "args": [],
+      "env": { "PHYSIM_WORKSPACE_ROOT": "/home/eli/physim_projects" }
+    }
+  }
+}
+```
+
+Confirm the connection under **Settings → MCP** (20 tools), and load the skill
+through a rule file (`.cursor/rules/physim-modeling.mdc`) that points at
+`skills/physim-modeling/SKILL.md`.
+
+> **中文完整部署与使用指南**：[`docs/USER_GUIDE_CN.md`](docs/USER_GUIDE_CN.md)
+> — Windows 11 + WSL 3.0 / Ubuntu 22.04 从零部署、DSH / Claude Code / Cursor
+> 注册与 skill 加载、九阶段对话式流程（Gate A / Gate B）、查看器与离线 HTML
+> 导出、环境变量与排障。
+
 ---
 
 ## Use it with the skill
@@ -309,6 +335,33 @@ Example first conversation:
 > `sim_run` (poll `sim_status`, report convergence + conservation) →
 > `sim_sweep` over film thickness → `viz_publish` (live Three.js URL +
 > `snapshot_curves.png`) → `viz_export_html`.
+
+---
+
+## Live demo
+
+`scripts/generate_demo.py` drives the installed MCP server end to end and
+rebuilds the shipped demo — a 2D axisymmetric three-region catalytic MOX gas
+sensor (Heater + Substrate + SensingFilm) with a whole-domain thermal field, a
+`SensingFilm`-restricted analyte, an internal Langmuir coverage species with
+surface diffusion, one 17-frame transient, a film-thickness geometry sweep and a
+3 × 4 `D_A` × `T_amb` sweep with sensitivity rankings and a Pareto frontier:
+
+```bash
+.toolchain/envs/physim/bin/python scripts/generate_demo.py
+# live viewer  -> http://127.0.0.1:18420  (workspace: demo_workspace/)
+# offline report -> ./demo_gas_sensor_report.html
+```
+
+The generated `demo_workspace/` is git-ignored; the standalone report and the
+four static previews (`docs/demo_assets/`) are committed:
+
+| Preview | What it shows |
+| --- | --- |
+| [`bc_preview.png`](docs/demo_assets/bc_preview.png) | colour-coded subdomains + BC/interface binding |
+| [`interface_callout.png`](docs/demo_assets/interface_callout.png) | zoom on the catalytic interface (surface species) |
+| [`snapshot_field.png`](docs/demo_assets/snapshot_field.png) | final-frame field snapshot |
+| [`snapshot_curves.png`](docs/demo_assets/snapshot_curves.png) | observables, KPIs, sweep and Pareto frontier |
 
 ---
 

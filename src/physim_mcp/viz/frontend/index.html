@@ -9,6 +9,15 @@
   </head>
   <body>
     <div id="app"></div>
+    <!--
+      The SPA chunk stays first so every asset parser/tests find the single
+      bundled module; the module is deferred, so this classic Plotly.js script
+      (staged by scripts/copy-plotly.mjs into public/assets) is guaranteed to
+      have executed before the viewer renders its first chart.  When the file
+      is absent — a lean <2 MB offline export strips it — `window.Plotly` is
+      simply undefined and charts.ts falls back to the SVG engine.
+    -->
     <script type="module" src="/src/main.ts"></script>
+    <script src="/assets/plotly.min.js"></script>
   </body>
 </html>

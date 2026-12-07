@@ -3,15 +3,16 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "PhySim multi-mesh viewer SPA (Three.js + KaTeX) bundled into physim_mcp/viz/static",
+  "description": "PhySim multi-mesh viewer SPA (Three.js + Plotly.js + KaTeX) bundled into physim_mcp/viz/static",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "node scripts/copy-plotly.mjs && vite",
+    "build": "node scripts/copy-plotly.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit"
   },
   "dependencies": {
     "katex": "^0.16.22",
+    "plotly.js-dist-min": "^4.3.1",
     "three": "^0.180.0"
   },
   "devDependencies": {

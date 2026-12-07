@@ -958,11 +958,17 @@ def _render_field_snapshot(
     units: str,
     run_id: str,
 ) -> Path:
-    """Render a static field snapshot via PyVista (Matplotlib fallback)."""
+    """Render a static field snapshot via PyVista (Matplotlib fallback).
+
+    The snapshot always shows the *final* frame: for a transient run frame 0 is
+    the (usually flat) initial condition, so publishing it would hand the user a
+    picture of nothing.  A steady run has exactly one frame either way.
+    """
     vertices = np.asarray(mesh_data["vertices"], dtype=np.float64)
     indices = np.asarray(mesh_data["indices"], dtype=np.int64)
     kind = str(mesh_data.get("primitive_kind", "triangle"))
-    values = np.asarray(field_values, dtype=np.float64)[0]
+    frames = np.asarray(field_values, dtype=np.float64)
+    values = frames[-1] if frames.ndim > 1 else frames
     title = f"{run_id} · {field_name}" + (f" [{units}]" if units else "")
     try:
         import pyvista as pv

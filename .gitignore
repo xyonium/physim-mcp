@@ -4,6 +4,9 @@
 # Superpowers session artifacts
 .superpowers/
 
+# Live demo workspace (regenerate with scripts/generate_demo.py)
+/demo_workspace/
+
 # Python
 __pycache__/
 *.py[cod]

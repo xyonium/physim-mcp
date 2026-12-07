@@ -1,10 +1,11 @@
 /**
- * Charts & analysis panel: Plotly-free interactive SVG charts.
+ * Charts & analysis panel: two interchangeable engines over one data model.
  *
- * The design brief allows either ``plotly.js-dist-min`` or "a clean lightweight
- * SVG/Canvas interactive chart".  The SVG implementation keeps the committed
- * static bundle (and therefore an offline ``report.html``) small enough to honour
- * a sub-megabyte export budget, while still providing a genuinely interactive
+ * **SVG engine (always available).**  The design brief allows either
+ * ``plotly.js-dist-min`` or "a clean lightweight SVG/Canvas interactive chart".
+ * The hand-written SVG implementation keeps the committed static bundle — and
+ * therefore an offline ``report.html`` — small enough to honour a
+ * sub-megabyte export budget, while still providing a genuinely interactive
  * experience:
  *
  * * observables: axes, grids, legend, hover crosshair + tooltip;
@@ -12,6 +13,16 @@
  *   click-to-pin inspection card, wheel zoom, drag pan and double-click/reset;
  * * Pareto frontier: same interactions with muted design points and an
  *   emphasised frontier.
+ *
+ * **Plotly.js engine (optional, additive).**  When ``window.Plotly`` exists —
+ * the live viewer loads ``/assets/plotly.min.js`` and a generous offline export
+ * embeds the same file — every panel *also* renders a real Plotly chart with a
+ * dark responsive layout, hover spike lines and the full modebar (box zoom,
+ * pan, reset, PNG download).  ``plotly_click`` is wired to the very same
+ * ``renderInspectCard`` so clicking any point/cell pins the inspection card and
+ * highlights the matching SVG mark.  Lean (<2 MB) exports drop the Plotly
+ * payload in the size-budget ladder and silently keep the SVG engine, which is
+ * why Plotly must never be the *only* renderer.
  *
  * All tooltip/inspection content is built with ``document.createElement`` and
  * ``textContent`` — never ``innerHTML`` — so solver-supplied names cannot inject
@@ -351,6 +362,319 @@ function appendTooltipRow(container: HTMLElement, label: string, value: string):
 }
 
 // ---------------------------------------------------------------------------
+// Optional Plotly.js engine
+//
+// ``plotly.js-dist-min`` is ~4.7 MB on disk / ~1.4 MB gzipped.  Shipping it is
+// optional by design: the live viewer references ``/assets/plotly.min.js`` and
+// a generous offline export embeds it, while a lean export drops it and every
+// panel keeps working through the SVG engine.  Plotly is therefore strictly
+// additive — it never replaces the SVG chart, the toolbar or the inspect card.
+// ---------------------------------------------------------------------------
+declare global {
+  interface Window {
+    /** Plotly.js global installed by ``/assets/plotly.min.js`` (or the offline payload). */
+    Plotly?: any;
+  }
+}
+
+const PLOTLY_FONT = '"Inter", "Segoe UI", system-ui, sans-serif';
+const PLOTLY_GRID = "rgba(148, 163, 184, 0.16)";
+const PLOTLY_AXIS_LINE = "rgba(148, 163, 184, 0.35)";
+
+interface PlotlyPanel {
+  library: any;
+  wrapper: HTMLElement;
+  container: HTMLElement;
+}
+
+interface PlotlyEventPoint {
+  customdata?: unknown;
+  x?: unknown;
+  y?: unknown;
+  pointIndex?: number;
+  pointNumber?: number;
+  curveNumber?: number;
+}
+
+function plotlyLibrary(): any | null {
+  if (typeof window === "undefined") return null;
+  const library = window.Plotly;
+  return library && typeof library.newPlot === "function" ? library : null;
+}
+
+function plotlyAxis(title: string): Record<string, unknown> {
+  return {
+    title: { text: title, font: { size: 11, color: "#94a3b8" } },
+    gridcolor: PLOTLY_GRID,
+    zerolinecolor: "rgba(148, 163, 184, 0.28)",
+    linecolor: PLOTLY_AXIS_LINE,
+    tickcolor: PLOTLY_AXIS_LINE,
+    ticks: "outside",
+    tickfont: { size: 10, color: "#94a3b8", family: PLOTLY_FONT },
+    showline: true,
+    showspikes: true,
+    spikemode: "across",
+    spikesnap: "cursor",
+    spikethickness: 1,
+    spikedash: "dot",
+    spikecolor: "#38bdf8",
+    automargin: true,
+  };
+}
+
+/** Dark, responsive Plotly layout shared by every panel. */
+function plotlyLayout(
+  title: string,
+  xLabel: string,
+  yLabel: string,
+  hovermode: "closest" | "x unified" = "closest",
+): Record<string, unknown> {
+  return {
+    autosize: true,
+    margin: { l: 62, r: 20, t: 38, b: 48 },
+    paper_bgcolor: "rgba(0, 0, 0, 0)",
+    plot_bgcolor: "rgba(11, 18, 32, 0.55)",
+    font: { family: PLOTLY_FONT, size: 11, color: "#cbd5e1" },
+    title: {
+      text: title,
+      x: 0,
+      xanchor: "left",
+      font: { size: 12, color: "#e6edf7", family: PLOTLY_FONT },
+    },
+    hovermode,
+    hoverlabel: {
+      bgcolor: "#0f172a",
+      bordercolor: "#1f2c42",
+      font: { color: "#e2e8f0", size: 11, family: PLOTLY_FONT },
+    },
+    legend: {
+      orientation: "h",
+      x: 0,
+      y: 1.08,
+      bgcolor: "rgba(0, 0, 0, 0)",
+      font: { size: 10, color: "#94a3b8", family: PLOTLY_FONT },
+    },
+    xaxis: plotlyAxis(xLabel),
+    yaxis: plotlyAxis(yLabel),
+  };
+}
+
+/** Modebar: box zoom, pan, zoom in/out, autoscale, reset and PNG download. */
+function plotlyConfig(filename: string): Record<string, unknown> {
+  return {
+    responsive: true,
+    displaylogo: false,
+    displayModeBar: true,
+    scrollZoom: true,
+    doubleClick: "reset",
+    modeBarButtonsToRemove: ["lasso2d", "select2d"],
+    toImageButtonOptions: {
+      format: "png",
+      filename,
+      width: 1280,
+      height: 820,
+      scale: 2,
+    },
+  };
+}
+
+/** Create the Plotly host (with a caption) and append it at the current position. */
+function createPlotlyPanel(host: HTMLElement, label: string): PlotlyPanel | null {
+  const library = plotlyLibrary();
+  if (!library) return null;
+  const wrapper = document.createElement("div");
+  wrapper.className = "chart-plotly-block";
+  const caption = document.createElement("p");
+  caption.className = "chart-plotly-caption";
+  caption.textContent = "Plotly.js · box zoom / pan / reset / PNG in the modebar";
+  const container = document.createElement("div");
+  container.className = "chart-plotly";
+  container.setAttribute("role", "img");
+  container.setAttribute("aria-label", `${label} (Plotly.js interactive chart)`);
+  container.dataset.engine = "plotly";
+  wrapper.append(caption, container);
+  host.appendChild(wrapper);
+  return { library, wrapper, container };
+}
+
+function renderPlotlyPanel(
+  panel: PlotlyPanel,
+  figure: { data: unknown[]; layout: Record<string, unknown> },
+  height: number,
+  filename: string,
+  onPoint: ((point: PlotlyEventPoint) => void) | null,
+): void {
+  const layout = { ...figure.layout, autosize: true, height };
+  const attach = (graph: any): void => {
+    if (!onPoint || !graph || typeof graph.on !== "function") return;
+    graph.on("plotly_click", (event: { points?: PlotlyEventPoint[] }) => {
+      const point = event?.points?.[0];
+      if (point) onPoint(point);
+    });
+  };
+  let pending: any;
+  try {
+    pending = panel.library.newPlot(
+      panel.container,
+      figure.data,
+      layout,
+      plotlyConfig(filename),
+    );
+  } catch {
+    panel.wrapper.remove();
+    return;
+  }
+  if (pending && typeof pending.then === "function") {
+    pending
+      .then(attach)
+      .catch(() => {
+        panel.wrapper.remove();
+      });
+  } else {
+    attach(pending);
+  }
+}
+
+/** Plotly traces for the observable time series (one line per scalar series). */
+function plotlySeriesFigure(
+  series: SeriesRecord[],
+  xLabel: string,
+  yLabel: string,
+): { data: unknown[]; layout: Record<string, unknown> } {
+  const data = series.map((item, index) => ({
+    type: "scatter",
+    mode: item.x.length <= 80 ? "lines+markers" : "lines",
+    name: item.name,
+    x: item.x,
+    y: item.y,
+    line: {
+      width: 2,
+      color: PALETTE[index % PALETTE.length],
+      dash: item.name.includes("along sweep") ? "dash" : "solid",
+    },
+    marker: { size: 4, color: PALETTE[index % PALETTE.length] },
+    hovertemplate: "%{y:.4g}<extra>" + item.name.replace(/</g, "&lt;") + "</extra>",
+  }));
+  return {
+    data,
+    layout: plotlyLayout("Time-series observables · Plotly.js", xLabel, yLabel, "x unified"),
+  };
+}
+
+/** Plotly traces for a sweep heatmap or a scatter/Pareto panel. */
+function plotlySweepFigure(spec: InteractiveChartSpec): {
+  data: unknown[];
+  layout: Record<string, unknown>;
+  resolve: (point: PlotlyEventPoint) => ChartDatum | null;
+} {
+  const byKey = new Map<string, ChartDatum>(
+    [...(spec.background ?? []), ...spec.primary].map((datum) => [datum.key, datum]),
+  );
+  const layout = plotlyLayout(spec.title, spec.xLabel, spec.yLabel);
+  const cells = spec.heatmap?.cells ?? [];
+  if (spec.heatmap && cells.length) {
+    const xs = [...new Set(cells.map((cell) => cell.x))].sort((first, second) => first - second);
+    const ys = [...new Set(cells.map((cell) => cell.y))].sort((first, second) => first - second);
+    const xIndex = new Map<number, number>(xs.map((value, index) => [value, index]));
+    const yIndex = new Map<number, number>(ys.map((value, index) => [value, index]));
+    const z: Array<Array<number | null>> = ys.map(() => xs.map(() => null));
+    const keys: Array<Array<string | null>> = ys.map(() => xs.map(() => null));
+    const texts: Array<Array<string | null>> = ys.map(() => xs.map(() => null));
+    for (const cell of cells) {
+      const column = xIndex.get(cell.x);
+      const row = yIndex.get(cell.y);
+      if (column === undefined || row === undefined) continue;
+      z[row][column] = cell.value;
+      keys[row][column] = cell.key;
+      texts[row][column] = cell.title;
+    }
+    const data = [
+      {
+        type: "heatmap",
+        x: xs,
+        y: ys,
+        z,
+        customdata: keys,
+        text: texts,
+        colorscale: "Viridis",
+        zmin: spec.heatmap.low,
+        zmax: spec.heatmap.high,
+        hoverongaps: false,
+        hovertemplate: "%{text}<br>%{z:.4g}<extra></extra>",
+        colorbar: {
+          thickness: 10,
+          len: 0.85,
+          tickfont: { size: 9, color: "#94a3b8" },
+          outlinewidth: 0,
+        },
+      },
+    ];
+    const resolve = (point: PlotlyEventPoint): ChartDatum | null => {
+      if (typeof point.customdata === "string") {
+        const datum = byKey.get(point.customdata);
+        if (datum) return datum;
+      }
+      const column = xIndex.get(Number(point.x));
+      const row = yIndex.get(Number(point.y));
+      if (column === undefined || row === undefined) return null;
+      const key = keys[row][column];
+      return key ? byKey.get(key) ?? null : null;
+    };
+    return { data, layout, resolve };
+  }
+
+  const background = spec.background ?? [];
+  const primary = spec.primary;
+  const data: unknown[] = [];
+  if (background.length) {
+    data.push({
+      type: "scatter",
+      mode: "markers",
+      name: spec.legend[0] ?? "design points",
+      x: background.map((datum) => datum.x),
+      y: background.map((datum) => datum.y),
+      text: background.map((datum) => datum.title),
+      customdata: background.map((datum) => datum.key),
+      marker: { size: 8, color: "rgba(148, 163, 184, 0.55)" },
+      hovertemplate: "%{text}<extra></extra>",
+    });
+  }
+  if (spec.connectPrimary && primary.length > 1) {
+    const ordered = [...primary].sort((first, second) => first.x - second.x);
+    data.push({
+      type: "scatter",
+      mode: "lines",
+      name: "front",
+      x: ordered.map((datum) => datum.x),
+      y: ordered.map((datum) => datum.y),
+      line: { color: "#f472b6", width: 1.6, dash: "dot" },
+      hoverinfo: "skip",
+      showlegend: false,
+    });
+  }
+  data.push({
+    type: "scatter",
+    mode: "markers",
+    name: spec.legend[spec.legend.length - 1] ?? "samples",
+    x: primary.map((datum) => datum.x),
+    y: primary.map((datum) => datum.y),
+    text: primary.map((datum) => datum.title),
+    customdata: primary.map((datum) => datum.key),
+    marker: {
+      size: primary.map((datum) => (datum.accent ? 12 : 9)),
+      color: primary.map((datum) => (datum.accent ? "#f472b6" : PALETTE[0])),
+      line: { width: 1, color: "#0b1220" },
+    },
+    hovertemplate: "%{text}<extra></extra>",
+  });
+  const resolve = (point: PlotlyEventPoint): ChartDatum | null => {
+    const key = typeof point.customdata === "string" ? point.customdata : "";
+    return key ? byKey.get(key) ?? null : null;
+  };
+  return { data, layout, resolve };
+}
+
+// ---------------------------------------------------------------------------
 // Observable time-series chart
 // ---------------------------------------------------------------------------
 /** Fully interactive multi-series line chart (observable time series). */
@@ -374,6 +698,9 @@ export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): v
 
   const canvas = createCanvas(host, "Time-series observables", 320);
   createChartToolbar(host, () => resetView());
+  // Optional Plotly twin of the SVG chart, inserted straight below the toolbar
+  // so its click-to-inspect card renders under the chart the user just clicked.
+  const plotlyPanel = createPlotlyPanel(host, "Time-series observables");
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
   tooltip.hidden = true;
@@ -609,6 +936,19 @@ export function renderLineChart(host: HTMLElement, allSeries: SeriesRecord[]): v
 
   draw();
   addLegend(host, series.map((item) => item.name));
+  if (plotlyPanel) {
+    renderPlotlyPanel(
+      plotlyPanel,
+      plotlySeriesFigure(series, xLabel, yLabel),
+      340,
+      "physim-observables",
+      (point) => {
+        const value = Number(point.x);
+        pinned = { xValue: nearestSample(Number.isFinite(value) ? value : series[0].x[0] ?? 0) };
+        renderInspection();
+      },
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +1043,7 @@ function renderInteractiveChart(spec: InteractiveChartSpec): void {
   let dragDomains: { x: [number, number]; y: [number, number] } | null = null;
 
   createChartToolbar(host, () => resetView());
+  const plotlyPanel = createPlotlyPanel(host, spec.title);
 
   const tooltip = document.createElement("div");
   tooltip.className = "chart-tooltip";
@@ -1002,6 +1343,22 @@ function renderInteractiveChart(spec: InteractiveChartSpec): void {
 
   draw();
   addLegend(host, spec.legend);
+  if (plotlyPanel) {
+    const figure = plotlySweepFigure(spec);
+    renderPlotlyPanel(
+      plotlyPanel,
+      figure,
+      (spec.height ?? 300) + 20,
+      "physim-sweep",
+      (point) => {
+        const datum = figure.resolve(point);
+        if (!datum) return;
+        pinnedKey = datum.key;
+        renderInspect(datum);
+        applyHighlight();
+      },
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

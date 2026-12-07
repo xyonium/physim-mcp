@@ -17,16 +17,18 @@ Size budget
 ``max_size_mb`` is enforced on the *final file size*.  When the payload is too
 large the exporter walks a deterministic reduction ladder:
 
-1. inline every KaTeX font (best typography) → inline only the ``woff2`` fonts
+1. keep the optional Plotly.js engine (``assets/plotly.min.js``, ~1.4 MB
+   gzipped) → drop it and fall back to the built-in interactive SVG charts;
+2. inline every KaTeX font (best typography) → inline only the ``woff2`` fonts
    → drop ``@font-face`` blocks entirely (system fallback fonts);
-2. halve the number of transient keyframes repeatedly (always keeping frame
+3. halve the number of transient keyframes repeatedly (always keeping frame
    ``0`` and frame ``-1``, down to a minimum of 2 frames);
-3. quantize Float32 field frames to Uint16 with a per-field value range;
-4. trim redundant buffers (cell tags, then field data entirely).
+4. quantize Float32 field frames to Uint16 with a per-field value range;
+5. trim redundant buffers (cell tags, then field data entirely).
 
 Each step is measured against the budget and the first fitting combination is
 written, so a sub-megabyte report is possible while a 20 MB export keeps full
-precision.
+precision *and* the real Plotly.js charts.
 """
 
 from __future__ import annotations
@@ -61,6 +63,9 @@ STATIC_DIR = Path(__file__).with_name("static")
 MIN_FRAMES = 2
 
 _SCRIPT_SRC_RE = re.compile(r"<script\b[^>]*\bsrc=[\"']([^\"']+)[\"'][^>]*>", re.IGNORECASE)
+#: Optional global engines referenced from ``index.html`` but *not* part of the
+#: single self-contained SPA module (they are embedded as their own payload).
+_OPTIONAL_GLOBAL_ASSETS = ("plotly.min.js",)
 _LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
 _ATTRIBUTE_RE = re.compile(r"\b(href|rel)=[\"']([^\"']+)[\"']", re.IGNORECASE)
 _FONT_FACE_RE = re.compile(r"@font-face\s*\{[^}]*\}", re.DOTALL)
@@ -98,7 +103,39 @@ window.PHYSIM_EMBEDDED_HTML = true;
       new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))
     ).text();
   }
-  decodePayload(document.getElementById("physim-bundle-payload").textContent)
+  function evaluateGlobal(source) {
+    var script = document.createElement("script");
+    script.textContent = source;
+    var parent = document.head || document.documentElement;
+    parent.appendChild(script);
+    if (script.parentNode) {
+      script.parentNode.removeChild(script);
+    }
+  }
+  // The Plotly.js engine is optional: generous exports embed it, lean <2 MB
+  // exports drop it in the size-budget ladder.  Either way the report must
+  // start, so a missing/failed payload resolves to the SVG chart engine.
+  function loadPlotly() {
+    var node = document.getElementById("physim-plotly-payload");
+    if (!node) {
+      return Promise.resolve(false);
+    }
+    return decodePayload(node.textContent)
+      .then(function (source) {
+        evaluateGlobal(source);
+        return Boolean(window.Plotly);
+      })
+      .catch(function (error) {
+        if (window.console) {
+          window.console.warn("PhySim: Plotly.js payload unavailable, using SVG charts", error);
+        }
+        return false;
+      });
+  }
+  loadPlotly()
+    .then(function () {
+      return decodePayload(document.getElementById("physim-bundle-payload").textContent);
+    })
     .then(function (bundleJson) {
       window.PHYSIM_EMBEDDED_BUNDLE = JSON.parse(bundleJson);
       return decodePayload(document.getElementById("physim-app-payload").textContent);
@@ -140,12 +177,17 @@ _HTML_TEMPLATE = """<!doctype html>
 <body>
 <div id="app"></div>
 <noscript>This PhySim report needs JavaScript to render its interactive Three.js scene.</noscript>
-<script id="physim-bundle-payload" type="application/gzip-base64">{bundle_payload}</script>
+{plotly_payload}<script id="physim-bundle-payload" type="application/gzip-base64">{bundle_payload}</script>
 <script id="physim-app-payload" type="application/gzip-base64">{app_payload}</script>
 <script>{bootstrap}</script>
 </body>
 </html>
 """
+
+_PLOTLY_PAYLOAD_TEMPLATE = (
+    '<script id="physim-plotly-payload" type="application/x-physim-gzip-base64">'
+    "{payload}</script>\n"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -167,8 +209,15 @@ def _parse_index(index_html: str) -> tuple[list[str], list[str]]:
     return scripts, styles
 
 
-def _load_assets(static_dir: Path) -> tuple[str, str, dict[str, Path]]:
-    """Read the built SPA: ``(javascript, css, font files by /assets URL)``."""
+def _load_assets(static_dir: Path) -> tuple[str, str, dict[str, Path], bytes | None]:
+    """Read the built SPA: ``(javascript, css, font files by /assets URL, plotly)``.
+
+    ``index.html`` may reference one optional global engine (``plotly.min.js``)
+    as its own classic script in addition to the single self-contained ES
+    module chunk.  The engine is returned as raw bytes so the budget ladder can
+    decide whether to embed it; the "exactly one module chunk" invariant still
+    applies to everything else.
+    """
     index_path = static_dir / "index.html"
     if not index_path.is_file():
         raise RuntimeError(
@@ -176,10 +225,16 @@ def _load_assets(static_dir: Path) -> tuple[str, str, dict[str, Path]]:
             "`cd src/physim_mcp/viz/frontend && pnpm install && pnpm run build`"
         )
     scripts, styles = _parse_index(index_path.read_text(encoding="utf-8"))
-    if not scripts:
+    module_scripts = [
+        url for url in scripts if not any(url.endswith(name) for name in _OPTIONAL_GLOBAL_ASSETS)
+    ]
+    optional_urls = [
+        url for url in scripts if any(url.endswith(name) for name in _OPTIONAL_GLOBAL_ASSETS)
+    ]
+    if not module_scripts:
         raise RuntimeError(f"{index_path} does not reference any built JavaScript chunk")
     javascript_parts: list[str] = []
-    for url in scripts:
+    for url in module_scripts:
         path = static_dir / url.lstrip("/")
         if not path.is_file():
             raise RuntimeError(f"viewer asset {url} referenced by index.html is missing")
@@ -189,6 +244,14 @@ def _load_assets(static_dir: Path) -> tuple[str, str, dict[str, Path]]:
             "viewer build must emit a single self-contained JavaScript chunk "
             f"(found {len(javascript_parts)}); check vite.config.ts"
         )
+    plotly_bytes: bytes | None = None
+    for url in optional_urls:
+        path = static_dir / url.lstrip("/")
+        if path.is_file():
+            # The optional engine is embedded as its own gzip payload, never as
+            # a network/relative reference, so the report stays self-contained.
+            plotly_bytes = path.read_bytes()
+            break
     if not styles:
         raise RuntimeError(f"{index_path} does not reference any built stylesheet")
     css_parts: list[str] = []
@@ -204,7 +267,7 @@ def _load_assets(static_dir: Path) -> tuple[str, str, dict[str, Path]]:
         path = static_dir / url.lstrip("/")
         if path.is_file():
             fonts[url] = path
-    return "\n".join(javascript_parts), css, fonts
+    return "\n".join(javascript_parts), css, fonts, plotly_bytes
 
 
 def _data_uri(path: Path) -> str:
@@ -488,14 +551,28 @@ def _gzip_b64(text: str) -> str:
     )
 
 
+def _gzip_b64_bytes(payload: bytes) -> str:
+    return base64.b64encode(gzip.compress(payload, compresslevel=9, mtime=0)).decode("ascii")
+
+
 def _render_html(
-    *, css: str, app_payload: str, bundle_payload: str, title: str
+    *,
+    css: str,
+    app_payload: str,
+    bundle_payload: str,
+    plotly_payload: str | None,
+    title: str,
 ) -> str:
     return _HTML_TEMPLATE.format(
         title=title,
         css=css,
         bundle_payload=bundle_payload,
         app_payload=app_payload,
+        plotly_payload=(
+            _PLOTLY_PAYLOAD_TEMPLATE.format(payload=plotly_payload)
+            if plotly_payload
+            else ""
+        ),
         bootstrap=_BOOTSTRAP,
     )
 
@@ -550,9 +627,11 @@ def export_standalone_html(
     payload = bundle_payload(bundle, project_dir)
 
     static_dir = Path(STATIC_DIR)
-    javascript, raw_css, fonts = _load_assets(static_dir)
+    javascript, raw_css, fonts, plotly_bytes = _load_assets(static_dir)
     app_payload = _gzip_b64(javascript)
     static_size = len(app_payload)
+    # Gzipped once: the ladder only decides whether the payload is embedded.
+    plotly_payload = _gzip_b64_bytes(plotly_bytes) if plotly_bytes else None
     project_label = html_module.escape(
         str(payload.get("project_id") or project_dir.name), quote=True
     )
@@ -570,25 +649,78 @@ def export_standalone_html(
 
     plan_all, original_frames = _frame_plan(payload, None)
     attempts: list[dict[str, Any]] = []
-    for font_mode in ("all", "woff2", "none"):
+
+    def add_ladder(*, plotly: bool) -> None:
+        """The full fidelity ladder for one Plotly decision (richest first)."""
+        for font_mode in ("all", "woff2", "none"):
+            attempts.append(
+                {
+                    "font_mode": font_mode,
+                    "keep": None,
+                    "quantize": False,
+                    "tags": True,
+                    "fields": True,
+                    "plotly": plotly,
+                }
+            )
+        keep = original_frames
+        while keep > MIN_FRAMES:
+            keep = max(MIN_FRAMES, int(math.ceil(keep / 2)))
+            attempts.append(
+                {
+                    "font_mode": "none",
+                    "keep": keep,
+                    "quantize": False,
+                    "tags": True,
+                    "fields": True,
+                    "plotly": plotly,
+                }
+            )
+
+    # Generous budgets keep the real Plotly.js engine; the lean ladder drops it
+    # first (it is by far the largest optional payload) exactly like the "none"
+    # font mode drops the KaTeX fonts, leaving the interactive SVG engine.
+    add_ladder(plotly=True)
+    add_ladder(plotly=False)
+    for quantize, tags, fields in ((True, True, True), (True, False, True), (True, False, False)):
         attempts.append(
-            {"font_mode": font_mode, "keep": None, "quantize": False, "tags": True, "fields": True}
+            {
+                "font_mode": "none",
+                "keep": MIN_FRAMES,
+                "quantize": quantize,
+                "tags": tags,
+                "fields": fields,
+                "plotly": False,
+            }
         )
-    keep = original_frames
-    while keep > MIN_FRAMES:
-        keep = max(MIN_FRAMES, int(math.ceil(keep / 2)))
-        attempts.append(
-            {"font_mode": "none", "keep": keep, "quantize": False, "tags": True, "fields": True}
+
+    # The embedded data payload depends only on the frame plan and the trim
+    # flags, so identical attempts (Plotly on/off, different font modes) reuse
+    # one build instead of re-reading and re-gzipping every buffer.
+    data_cache: dict[tuple[Any, ...], tuple[dict[str, Any], int, str]] = {}
+
+    def data_for(attempt: dict[str, Any]) -> tuple[dict[str, Any], int, str]:
+        key = (
+            "all" if attempt["keep"] is None else int(attempt["keep"]),
+            bool(attempt["quantize"]),
+            bool(attempt["tags"]),
+            bool(attempt["fields"]),
         )
-    attempts.append(
-        {"font_mode": "none", "keep": MIN_FRAMES, "quantize": True, "tags": True, "fields": True}
-    )
-    attempts.append(
-        {"font_mode": "none", "keep": MIN_FRAMES, "quantize": True, "tags": False, "fields": True}
-    )
-    attempts.append(
-        {"font_mode": "none", "keep": MIN_FRAMES, "quantize": True, "tags": False, "fields": False}
-    )
+        if key not in data_cache:
+            plan = plan_all if attempt["keep"] is None else _frame_plan(payload, attempt["keep"])[0]
+            data, frames_kept = _build_data_payload(
+                project_dir,
+                payload,
+                frame_plan=plan,
+                quantize=attempt["quantize"],
+                include_tags=attempt["tags"],
+                include_fields=attempt["fields"],
+                max_size_mb=budget,
+                static_size=static_size,
+            )
+            encoded = _gzip_b64(json.dumps(_json_safe(data), allow_nan=False))
+            data_cache[key] = (data, frames_kept, encoded)
+        return data_cache[key]
 
     best: tuple[int, str, dict[str, Any], dict[str, Any]] | None = None
     reductions: list[str] = []
@@ -596,23 +728,13 @@ def export_standalone_html(
     chosen_data: dict[str, Any] | None = None
     chosen_frames = 0
     for attempt in attempts:
-        plan = plan_all if attempt["keep"] is None else _frame_plan(payload, attempt["keep"])[0]
-        data, frames_kept = _build_data_payload(
-            project_dir,
-            payload,
-            frame_plan=plan,
-            quantize=attempt["quantize"],
-            include_tags=attempt["tags"],
-            include_fields=attempt["fields"],
-            max_size_mb=budget,
-            static_size=static_size,
-        )
-        bundle_payload_b64 = _gzip_b64(json.dumps(_json_safe(data), allow_nan=False))
+        data, frames_kept, bundle_payload_b64 = data_for(attempt)
         css = css_for(attempt["font_mode"])
         html = _render_html(
             css=css,
             app_payload=app_payload,
             bundle_payload=bundle_payload_b64,
+            plotly_payload=plotly_payload if attempt["plotly"] else None,
             title=title,
         )
         size = len(html.encode("utf-8"))
@@ -620,7 +742,7 @@ def export_standalone_html(
             f"fonts={attempt['font_mode']} "
             f"frames={frames_kept if attempt['fields'] else 0} "
             f"quantized={attempt['quantize']} tags={attempt['tags']} "
-            f"fields={attempt['fields']}"
+            f"fields={attempt['fields']} plotly={attempt['plotly']}"
         )
         if size <= budget_bytes:
             chosen_attempt = attempt
@@ -663,6 +785,7 @@ def export_standalone_html(
         "max_size_mb": budget,
         "budget_satisfied": bool(budget_satisfied),
         "font_mode": str(chosen_attempt["font_mode"]),
+        "plotly_included": bool(chosen_attempt["plotly"]),
         "quantized": bool(chosen_attempt["quantize"]),
         "cell_tags_included": bool(chosen_attempt["tags"]),
         "fields_included": bool(chosen_attempt["fields"]),

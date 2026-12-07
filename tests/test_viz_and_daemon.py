@@ -982,6 +982,68 @@ def test_export_with_generous_budget_keeps_every_frame(project_dir: Path):
     assert (project_dir / "viz" / "report.html").stat().st_size <= 25 * 1024 * 1024
 
 
+def test_generous_export_embeds_the_plotly_engine_before_the_app(project_dir: Path):
+    """A 20 MB export carries the real Plotly.js engine as its own gzip payload."""
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=20.0)
+    assert result["plotly_included"] is True
+    html = (project_dir / "viz" / "report.html").read_text(encoding="utf-8")
+    assert (
+        '<script id="physim-plotly-payload" type="application/x-physim-gzip-base64">'
+        in html
+    )
+    # Decoded and evaluated before the bundle/app payloads, so ``window.Plotly``
+    # exists by the time the viewer renders its first chart.
+    assert html.index("physim-plotly-payload") < html.index("physim-bundle-payload")
+    assert "loadPlotly" in html
+    # Still fully offline: the engine is embedded, never referenced by URL.
+    assert 'src="/assets' not in html
+    assert 'src="/assets/plotly.min.js"' not in html
+    engine = _extract_payload(html, "physim-plotly-payload")
+    assert len(engine) > 1_000_000
+    assert b"window.Plotly" in engine
+
+
+def test_tight_export_drops_the_plotly_payload_and_keeps_the_svg_engine(project_dir: Path):
+    """The 0.5 MB stress export stays lean: SVG charts, no Plotly payload."""
+    result = export_standalone_html(project_dir, RUN_OK, max_size_mb=0.5)
+    assert result["plotly_included"] is False
+    assert result["budget_satisfied"] is True
+    assert result["size_bytes"] <= int(0.5 * 1024 * 1024)
+    html = (project_dir / "viz" / "report.html").read_text(encoding="utf-8")
+    assert 'id="physim-plotly-payload"' not in html
+    app_js = _extract_payload(html, "physim-app-payload").decode("utf-8")
+    # The SVG engine and its click-to-inspect card survive the trim, and the
+    # bundled viewer still knows how to attach a Plotly click handler.
+    for token in ("chart-inspect", "pointermove", "plotly_click", "chart-tooltip"):
+        assert token in app_js, f"lean export lost the SVG chart engine token {token}"
+
+
+def test_plotly_engine_is_additive_in_charts_and_index_html():
+    from physim_mcp import viz as viz_package
+
+    package_dir = Path(viz_package.__file__).parent
+    charts = (package_dir / "frontend" / "src" / "charts.ts").read_text(encoding="utf-8")
+    assert "declare global" in charts
+    assert "Plotly?: any" in charts
+    assert "window.Plotly" in charts
+    for token in (
+        "newPlot",
+        "plotly_click",
+        "renderInspectCard",
+        "showspikes",
+        "responsive: true",
+        "modeBarButtonsToRemove",
+        "toImageButtonOptions",
+        "createChartToolbar",
+    ):
+        assert token in charts, f"charts.ts is missing the Plotly integration token {token}"
+    # The SVG interaction helpers are still wired to the same panels.
+    for token in ('"pointermove"', '"wheel"', '"dblclick"', "renderInspect"):
+        assert token in charts, f"charts.ts lost the SVG interaction token {token}"
+    index = (package_dir / "static" / "index.html").read_text(encoding="utf-8")
+    assert '<script src="/assets/plotly.min.js"></script>' in index
+
+
 def test_export_defaults_to_last_run_and_validates_budget(project_dir: Path):
     result = export_standalone_html(project_dir, max_size_mb=5.0)
     assert result["run_id"] == RUN_OK
@@ -1110,8 +1172,18 @@ def test_committed_static_viewer_bundle_is_present():
         static_dir / url.lstrip("/")
         for url in re.findall(r'<script[^>]*src="([^"]+)"', html)
     ]
-    assert len(scripts) == 1 and scripts[0].is_file()
-    assert scripts[0].stat().st_size > 100_000  # Three.js + KaTeX bundled
+    # Exactly one self-contained ES module chunk (the offline export executes it
+    # as a single blob module) ...
+    module_chunks = [path for path in scripts if path.name.startswith("physim-viewer-")]
+    assert len(module_chunks) == 1 and module_chunks[0].is_file()
+    assert module_chunks[0].stat().st_size > 100_000  # Three.js + KaTeX bundled
+    # ... plus the optional classic Plotly.js engine, which the live viewer loads
+    # for its second (full Plotly) chart renderer and the generous offline
+    # export embeds as a gzip payload.  A lean export simply strips it.
+    plotly_assets = [path for path in scripts if path.name == "plotly.min.js"]
+    assert len(plotly_assets) == 1, "index.html must reference /assets/plotly.min.js"
+    assert plotly_assets[0].is_file()
+    assert plotly_assets[0].stat().st_size > 1_000_000
     styles = [
         static_dir / url.lstrip("/")
         for url in re.findall(r'<link[^>]*href="([^"]+)"', html)
@@ -1119,7 +1191,7 @@ def test_committed_static_viewer_bundle_is_present():
     assert styles and all(path.is_file() for path in styles)
     fonts = list((static_dir / "assets").glob("*.woff2"))
     assert fonts, "KaTeX woff2 fonts must be shipped with the static SPA"
-    for path in scripts + styles:
+    for path in module_chunks + styles:
         assert "node_modules" not in path.read_text(encoding="utf-8", errors="ignore")
 
 
@@ -1331,7 +1403,11 @@ def test_frontend_interaction_lifecycle_and_planar_contracts():
         assert token in main, f"main.ts is missing {token}"
 
     static_dir = package_dir / "static" / "assets"
-    bundle_js = next(static_dir.glob("*.js")).read_text(encoding="utf-8")
+    # Only the SPA chunk: ``plotly.min.js`` is a separate optional engine that
+    # is shipped beside it, not part of the bundled module.
+    bundle_js = next(iter(sorted(static_dir.glob("physim-viewer-*.js")))).read_text(
+        encoding="utf-8"
+    )
     for token in ("pointermove", "pointerleave", "wheel", "dblclick", "chart-inspect"):
         assert token in bundle_js, f"built viewer JS is missing {token}"
 
