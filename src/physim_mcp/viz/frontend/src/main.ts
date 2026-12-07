@@ -374,10 +374,15 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
   wireControls(scene, bundle, resources, options, layerOptions);
 
   void scene
-    .load()
+    .load({ meshId: layerOptions[0].meshId, fieldName: layerOptions[0].fieldName })
     .then(() => {
       if (generation !== renderGeneration) return;
-      byId("viewer-loading").hidden = true;
+      // Belt and braces: the global `[hidden]` rule already wins over the
+      // `.viewer-loading { display: flex }` class, but an inline display:none
+      // keeps the overlay down even if a future stylesheet regresses.
+      const loadingEl = byId("viewer-loading");
+      loadingEl.hidden = true;
+      loadingEl.style.display = "none";
       const slider = byId<HTMLInputElement>("timeline-range");
       slider.max = String(Math.max(scene.frameCount - 1, 0));
       if (scene.frameCount <= 1) {

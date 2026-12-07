@@ -30,6 +30,14 @@
   box-sizing: border-box;
 }
 
+/* The UA `[hidden] { display: none }` rule loses to any author class rule that
+   sets `display` (e.g. `.viewer-loading { display: flex }`).  Without this
+   global override, `element.hidden = true` leaves the loading overlay and the
+   other hidden panels painted on top of the canvas. */
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -424,6 +432,12 @@ a {
   font-size: 0.85rem;
   letter-spacing: 0.02em;
   backdrop-filter: blur(2px);
+  /* The overlay must never swallow canvas pointer events, even while visible. */
+  pointer-events: none;
+}
+
+.viewer-loading[hidden] {
+  display: none !important;
 }
 
 .spinner {

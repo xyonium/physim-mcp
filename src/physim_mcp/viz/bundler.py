@@ -726,6 +726,75 @@ def _sweep_tables(
     return tables
 
 
+def _observable_units(project_dir: Path) -> dict[str, str]:
+    """Declared units of the project's observables (``""`` when unknown)."""
+    spec = _project_record(project_dir).get("spec")
+    if not isinstance(spec, Mapping):
+        return {}
+    units: dict[str, str] = {}
+    for entry in spec.get("observables") or []:
+        if isinstance(entry, Mapping) and entry.get("name"):
+            units[str(entry["name"])] = str(entry.get("unit") or "")
+    return units
+
+
+def _transient_series(manifest: Any, project_dir: Path) -> list[VizSeries]:
+    """Per-frame scalar observables -> 1-D time series for a transient run.
+
+    The solver records the observable history in ``manifest.diagnostics``
+    (``observables`` + ``observable_times``).  Without this a *single* transient
+    run has fields but no signal curves at all, so the viewer's chart panel and
+    the exported report would show "no scalar observables recorded" - the one
+    plot a sensor demo must have.  A steady run stores a single frame, which is
+    not a curve, so nothing is emitted for it.
+    """
+    diagnostics = getattr(manifest, "diagnostics", None)
+    if not isinstance(diagnostics, Mapping):
+        return []
+    history = diagnostics.get("observables") or []
+    times = diagnostics.get("observable_times") or []
+    if not isinstance(history, Sequence) or not isinstance(times, Sequence):
+        return []
+    count = min(len(history), len(times))
+    if count < 2:
+        return []
+    names: list[str] = []
+    for record in history[:count]:
+        if isinstance(record, Mapping):
+            for name in record:
+                if str(name) not in names:
+                    names.append(str(name))
+    if not names:
+        return []
+    units = _observable_units(project_dir)
+    x_values = [_optional_float(times[index]) for index in range(count)]
+    series: list[VizSeries] = []
+    for name in names:
+        pairs: list[tuple[float, float]] = []
+        for index in range(count):
+            record = history[index]
+            if not isinstance(record, Mapping):
+                continue
+            x_value = x_values[index]
+            y_value = _optional_float(record.get(name))
+            if x_value is None or y_value is None:
+                continue
+            pairs.append((x_value, y_value))
+        if len(pairs) < 2:
+            continue
+        series.append(
+            VizSeries(
+                name=name,
+                x=[pair[0] for pair in pairs],
+                y=[pair[1] for pair in pairs],
+                x_label="t [s]",
+                y_label=name,
+                units=units.get(name, ""),
+            )
+        )
+    return series
+
+
 def _sweep_series(rows: Sequence[Mapping[str, Any]]) -> list[VizSeries]:
     completed = [
         row
@@ -1103,6 +1172,40 @@ def _render_field_snapshot_matplotlib(
     return png_path
 
 
+def _readable_series(
+    series: Sequence[VizSeries], *, decades: float = 3.0
+) -> list[VizSeries]:
+    """Drop series that would be invisible next to the first one.
+
+    The preview panel is a single linear axis, so a nanoampere current drawn
+    next to a mol/m^3 concentration is just a flat line.  Keep the first series
+    as the reference magnitude and only add the ones within ``decades`` orders
+    of magnitude of it - the interactive viewer still has every series.
+    """
+    chosen: list[VizSeries] = []
+    reference: float | None = None
+    for item in series:
+        peak = max(
+            (abs(float(value)) for value in item.y if math.isfinite(float(value))),
+            default=0.0,
+        )
+        if not chosen:
+            chosen.append(item)
+            reference = peak if peak > 0.0 else None
+            continue
+        if reference is None:
+            chosen.append(item)
+            continue
+        if peak == 0.0:
+            chosen.append(item)
+            continue
+        ratio = peak / reference
+        if ratio > 10.0**decades or ratio < 10.0 ** (-decades):
+            continue
+        chosen.append(item)
+    return chosen
+
+
 def _render_curves_snapshot(
     png_path: Path,
     *,
@@ -1138,7 +1241,7 @@ def _render_curves_snapshot(
             for series in bundle.series
             if " vs " not in series.name and " along sweep" not in series.name
         ]
-        plotted_series = scalar_series or list(bundle.series)
+        plotted_series = _readable_series(scalar_series or list(bundle.series))
         for color, series in zip(palette, plotted_series):
             if len(series.x) < 2:
                 continue
@@ -1632,9 +1735,13 @@ def build_viz_bundle(
                     units=str(entry.get("units") or ""),
                 )
             )
+    transient_series = _transient_series(manifest, project_dir)
     bundle.series.extend(scalar_series)
+    bundle.series.extend(transient_series)
     bundle.series.extend(_sweep_series(sweep_rows))
-    observables_csv = _write_observables_csv(viz_dir, scalar_series)
+    observables_csv = _write_observables_csv(
+        viz_dir, [*scalar_series, *transient_series]
+    )
 
     bundle.tables.extend(tables)
     project = _project_record(project_dir)

@@ -1195,6 +1195,50 @@ def test_committed_static_viewer_bundle_is_present():
         assert "node_modules" not in path.read_text(encoding="utf-8", errors="ignore")
 
 
+def test_committed_viewer_css_and_js_enforce_the_hidden_loading_overlay():
+    """Regression: the ``"Loading field buffers…"`` overlay must really go away.
+
+    ``.viewer-loading { display: flex }`` is an author rule, so it beats the
+    user-agent ``[hidden] { display: none }``.  Without the global
+    ``[hidden] { display: none !important }`` the overlay keeps covering the
+    Three.js canvas after ``scene.load()`` resolves, in both the live daemon
+    and the offline HTML export.
+    """
+    from physim_mcp import viz as viz_package
+
+    static_dir = Path(viz_package.__file__).parent / "static"
+    style_files = sorted((static_dir / "assets").glob("style-*.css"))
+    assert style_files, "the built SPA stylesheet is missing"
+    for style in style_files:
+        css = re.sub(r"\s+", "", style.read_text(encoding="utf-8"))
+        assert "[hidden]{display:none!important}" in css, (
+            f"{style.name} lost the global [hidden] override"
+        )
+        assert ".viewer-loading[hidden]{display:none!important}" in css, (
+            f"{style.name} lost the .viewer-loading[hidden] override"
+        )
+        assert ".viewer-loading{position:absolute" in css
+        loading_rule = css[css.index(".viewer-loading{") :]
+        assert "pointer-events:none" in loading_rule[:400], (
+            "the loading overlay must never intercept canvas pointer events"
+        )
+
+    js_files = sorted((static_dir / "assets").glob("physim-viewer-*.js"))
+    assert len(js_files) == 1, "expected exactly one bundled viewer module"
+    js = re.sub(r"\s+", "", js_files[0].read_text(encoding="utf-8"))
+    # Find the scene.load() success handler: the only place that both hides
+    # #viewer-loading and forcibly clears its inline display.
+    hiding = [
+        js[mark.end() : mark.end() + 400]
+        for mark in re.finditer(r'viewer-loading"\)', js)
+    ]
+    hiding = [window for window in hiding if "hidden=!0" in window]
+    assert hiding, "the built JS no longer sets hidden = true on #viewer-loading"
+    assert any('style.display="none"' in window for window in hiding), (
+        'the built JS no longer clears the inline style on #viewer-loading'
+    )
+
+
 def test_export_rejects_an_impossible_size_budget(project_dir: Path):
     """An unreachable ``max_size_mb`` must fail, not silently write 3x the budget."""
     from physim_mcp.viz.export_html import ExportBudgetExceeded

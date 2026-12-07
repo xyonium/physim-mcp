@@ -1313,13 +1313,22 @@ def _render_2d_preview(data: _PreviewData, path: Path) -> None:
         fontsize=10,
     )
     axes.grid(True, linestyle=":", linewidth=0.5, alpha=0.5)
-    figure.subplots_adjust(left=0.09, right=0.99, top=0.90, bottom=0.32)
+    # ``mode="expand"`` across the full figure width: a multi-region model with
+    # long interface names otherwise pushes the last legend column past the
+    # saved canvas (``bbox_inches="tight"`` does not recover text that spills
+    # out of an equal-width column).  The bottom margin follows the legend row
+    # count so 4 columns of entries never sit under a band of dead space.
+    legend_rows = max(1, math.ceil(len(labels) / 4))
+    figure.subplots_adjust(
+        left=0.09, right=0.99, top=0.90, bottom=min(0.42, 0.11 + 0.065 * legend_rows)
+    )
     figure.legend(
         handles,
         labels,
         loc="lower center",
-        bbox_to_anchor=(0.5, 0.01),
+        bbox_to_anchor=(0.005, 0.005, 0.99, 0.10),
         ncol=4,
+        mode="expand",
         fontsize=7.5,
         frameon=False,
     )

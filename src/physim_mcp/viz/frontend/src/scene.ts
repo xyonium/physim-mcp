@@ -260,7 +260,7 @@ export class ViewerScene {
   }
 
   // -- loading ---------------------------------------------------------
-  async load(): Promise<void> {
+  async load(preferred?: { meshId: string; fieldName: string | null }): Promise<void> {
     const entries = Object.entries(this.bundle.meshes).filter(([, mesh]) => !isHiddenAlias(mesh));
     if (!entries.length) {
       this.options.onStatus?.("This bundle contains no renderable meshes.");
@@ -294,9 +294,16 @@ export class ViewerScene {
     this.computeBounds();
     this.addSceneHelpers();
     this.frameAll();
+    // The active layer must be the one the layer <select> shows first
+    // (``choices[0]``) — not simply the first mesh inserted, which may be an
+    // uncoloured ``whole_domain`` host mesh while the data lives on a
+    // codim-0 submesh (multi-region runs such as the CGM sensor).
     const first = this.layers.keys().next().value as string;
-    const firstLayer = this.layers.get(first);
-    await this.setActiveLayer(first, firstLayer?.field?.name ?? null);
+    const active =
+      preferred && this.layers.has(preferred.meshId)
+        ? preferred
+        : { meshId: first, fieldName: this.layers.get(first)?.field?.name ?? null };
+    await this.setActiveLayer(active.meshId, active.fieldName);
     this.emitTimeline();
     this.dirty = true;
   }

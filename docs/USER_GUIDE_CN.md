@@ -640,10 +640,21 @@ viz_export_html(project_id, max_size_mb=20)  # 单文件、离线、无外链的
 
 ### 4.3 演示工程（可直接打开）
 
-仓库根目录的 `demo_gas_sensor_report.html` 是一次真实运行的 20 MB 档导出报告：
-2D 轴对称三区域 MOX 气体传感器（Heater + Substrate + SensingFilm），
-17 帧瞬态 + 3 点膜厚几何扫描 + 3×4 = 12 点 `D_A × T_amb` 二维扫描 + Pareto 前沿。
-静态预览图在 `docs/demo_assets/`：
+仓库根目录有两份真实运行的 20 MB 档导出报告：
+
+* `demo_cgm_sensor_report.html`（**主演示**）：2D 平面「wired-enzyme」CGM
+  传感器 —— 碳电极 + GOx/Os 氧化还原聚合物水凝胶 + P4VP 限扩散膜。`c_G`/`c_O2`
+  跨 `EnzymeOsLayer + P4VPMembrane`（扩散系数在 P4VP 相界处下降），还原态介体
+  `c_Os_red` 严格限制在 `EnzymeOsLayer` 的 codim-0 子网格，电极覆盖度
+  `theta_Os` 位于 codim-1 的 `EnzymeElectrodeInterface`（含表面反应与表面扩散）。
+  +40 mV 下只有 Os 通路可被氧化，$\text{O}_2\to\text{H}_2\text{O}_2$ 支路电子
+  永久损失。17 帧瞬态（$t_{90}\approx 100$ s）+ 3×4 `D_G_p4vp × c_G_isf` 扫描 +
+  3 点 `l_p4vp` 几何扫描。
+* `demo_gas_sensor_report.html`：2D 轴对称三区域 MOX 气体传感器
+  （Heater + Substrate + SensingFilm），17 帧瞬态 + 3 点膜厚几何扫描 +
+  3×4 = 12 点 `D_A × T_amb` 二维扫描 + Pareto 前沿。
+
+静态预览图（CGM 主演示）在 `docs/demo_assets/`：
 
 ![BC/子域彩色预览](demo_assets/bc_preview.png)
 
@@ -657,8 +668,12 @@ viz_export_html(project_id, max_size_mb=20)  # 单文件、离线、无外链的
 .toolchain/envs/physim/bin/python scripts/generate_demo.py
 # 然后浏览器打开
 #   http://127.0.0.1:18420                     实时查看器（demo_workspace）
-#   ./demo_gas_sensor_report.html             离线单文件报告
+#   ./demo_cgm_sensor_report.html             离线单文件报告（CGM 主演示）
+#   ./demo_gas_sensor_report.html             离线单文件报告（MOX 气体传感器）
 ```
+
+查看器默认打开 **CGM 的 17 帧瞬态 run**（时间轴可直接播放）；顶栏 `Run`
+下拉框可切到 12 点二维扫描与 3 点 P4VP 膜厚几何扫描。
 
 ---
 
@@ -820,7 +835,27 @@ CI/本仓库要求 `pytest tests/ -q -W error`（warning 视为失败）。常�
 ### 6.3 演示工程脚本做了什么
 
 `scripts/generate_demo.py` 是一个**标准 MCP 客户端**，用
-`create_mcp_server(workspace_root="<REPO>/demo_workspace")` 驱动完整九阶段：
+`create_mcp_server(workspace_root="<REPO>/demo_workspace")` 驱动完整九阶段，
+依次构建 **CGM 主演示** 与 **MOX 气体传感器** 两个工程：
+
+**CGM 主演示（`cgm_p4vp_os_sensor`）**
+
+1. `project_create`（`dimension=2`、`cartesian`）→ `spec_update`（25 个参数、
+   3 个子域、4 条外边界、2 个内部界面、2 个 bulk 物种 + 1 个介体 + 1 个表面覆盖度、
+   Os/O₂ 竞争动力学 + +40 mV 电子转移）→ `spec_validate` → `symbolic_analyze`
+   （`Da=0.96`、`Thiele=0.98`；手工设计数 `Bi_m=1.2e-2`、`γ_O2=2e-3`）→ **Gate A**；
+2. `geometry_build`（原生平面：CarbonElectrode 5 µm / EnzymeOsLayer 15 µm /
+   P4VPMembrane 25 µm，宽 100 µm）→ `geometry_inspect` → `mesh_generate`
+   （1.5 µm，约 5 千单元）→ **Gate B**；
+3. 3×4 二维扫描 `D_G_p4vp ∈ {5, 10, 20}×10⁻¹² m²/s` × `c_G_isf ∈ {5, 10, 15, 30} mM`
+   （12 点，灵敏度排序 + Pareto `max:I_electrode_40mV` / `min:t_90`）；
+4. 3 点几何扫描 `l_p4vp ∈ {15, 25, 35} µm`；
+5. **最后**跑 17 帧瞬态（`refinement_check`）：$I=4.5$ nA（100×100 µm 电极）、
+   $t_{90}\approx 102$ s、$c_{G,\text{enz}}\approx 1.5$ mM、$c_{G,\text{p4vp}}\approx 4.6$ mM；
+6. `stop_viewer_daemon` → `viz_publish(port=18420)` → `viz_export_html(max_size_mb=20.0)`；
+7. 复制报告为 `demo_cgm_sensor_report.html`，四张预览图复制到 `docs/demo_assets/`。
+
+**MOX 气体传感器（`mox_gas_sensor_demo`）**
 
 1. `project_create`（`dimension=2`、`axisymmetric`）→ `spec_update`（15 个参数、
    3 个子域、4 条外边界、1 个内部催化界面、Arrhenius Langmuir + 催化消耗、
@@ -832,10 +867,8 @@ CI/本仓库要求 `pytest tests/ -q -W error`（warning 视为失败）。常�
 4. 几何扫描：`t_film ∈ {80, 100, 125} µm`；
 5. 二维扫描：`D_A ∈ {0.5, 1, 2}×10⁻⁹ m²/s` × `T_amb ∈ {295, 305, 315, 325} K`，
    12 点，输出灵敏度排序与 Pareto 前沿（`max θ̄` vs `min t_90`）；
-6. `viz_publish(port=18420)` → 守护进程常驻；
-7. `viz_export_html(max_size_mb=20.0)` → 复制为仓库根目录
-   `demo_gas_sensor_report.html`，并把 `bc_preview.png`、`interface_callout.png`、
-   `snapshot_field.png`、`snapshot_curves.png` 复制到 `docs/demo_assets/`。
+6. `viz_export_html(max_size_mb=20.0)` → 复制为仓库根目录
+   `demo_gas_sensor_report.html`（查看器仍停留在 CGM 主演示上）。
 
 `demo_workspace/` 已在 `.gitignore` 中忽略（可随时删除重建），
 脚本与文档、预览图会提交。

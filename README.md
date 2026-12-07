@@ -341,27 +341,44 @@ Example first conversation:
 ## Live demo
 
 `scripts/generate_demo.py` drives the installed MCP server end to end and
-rebuilds the shipped demo — a 2D axisymmetric three-region catalytic MOX gas
-sensor (Heater + Substrate + SensingFilm) with a whole-domain thermal field, a
-`SensingFilm`-restricted analyte, an internal Langmuir coverage species with
-surface diffusion, one 17-frame transient, a film-thickness geometry sweep and a
-3 × 4 `D_A` × `T_amb` sweep with sensitivity rankings and a Pareto frontier:
+rebuilds **two** shipped demos.
+
+**1. The wired-enzyme CGM (`cgm_p4vp_os_sensor`, primary)** — a 2D planar
+carbon-electrode / GOx + Os redox-polymer / poly(4-vinylpyridine) stack for
+continuous glucose monitoring. `c_G` and `c_O2` live on the
+`EnzymeOsLayer` + `P4VPMembrane` union (the diffusivity drops to
+`D_G_p4vp` at the P4VP interphase so the membrane, not the enzyme, owns the
+glucose resistance), the reduced mediator `c_Os_red` is restricted to a
+codim-0 `EnzymeOsLayer` submesh, and the electrode coverage `theta_Os` sits on
+the codim-1 `EnzymeElectrodeInterface` with surface kinetics and surface
+diffusion. The competing electron acceptors are explicit: at **+40 mV** only
+the osmium route is electroactive, so the `f_O2 · R_GOx` branch is lost as
+H₂O₂. It runs a 3 × 4 `D_G_p4vp` × `c_G_isf` sweep, a 3-point `l_p4vp`
+geometry sweep and the 17-frame transient **last**, so the viewer opens on the
+timeline animation and the `Run` dropdown switches between all three runs.
+
+**2. The MOX gas sensor (`mox_gas_sensor_demo`)** — a 2D axisymmetric
+three-region catalytic gas sensor (Heater + Substrate + SensingFilm) with a
+whole-domain thermal field, a `SensingFilm`-restricted analyte, an internal
+Langmuir coverage species with surface diffusion, one 17-frame transient, a
+film-thickness geometry sweep and a 3 × 4 `D_A` × `T_amb` sweep with
+sensitivity rankings and a Pareto frontier.
 
 ```bash
 .toolchain/envs/physim/bin/python scripts/generate_demo.py
 # live viewer  -> http://127.0.0.1:18420  (workspace: demo_workspace/)
-# offline report -> ./demo_gas_sensor_report.html
+# offline reports -> ./demo_cgm_sensor_report.html, ./demo_gas_sensor_report.html
 ```
 
-The generated `demo_workspace/` is git-ignored; the standalone report and the
-four static previews (`docs/demo_assets/`) are committed:
+The generated `demo_workspace/` is git-ignored; the two standalone reports and
+the four static previews of the CGM demo (`docs/demo_assets/`) are committed:
 
 | Preview | What it shows |
 | --- | --- |
-| [`bc_preview.png`](docs/demo_assets/bc_preview.png) | colour-coded subdomains + BC/interface binding |
-| [`interface_callout.png`](docs/demo_assets/interface_callout.png) | zoom on the catalytic interface (surface species) |
-| [`snapshot_field.png`](docs/demo_assets/snapshot_field.png) | final-frame field snapshot |
-| [`snapshot_curves.png`](docs/demo_assets/snapshot_curves.png) | observables, KPIs, sweep and Pareto frontier |
+| [`bc_preview.png`](docs/demo_assets/bc_preview.png) | colour-coded subdomains + BC/interface binding of the CGM stack |
+| [`interface_callout.png`](docs/demo_assets/interface_callout.png) | zoom on the `EnzymeElectrodeInterface` (the `theta_Os` surface species) |
+| [`snapshot_field.png`](docs/demo_assets/snapshot_field.png) | final-frame `c_G`: 10 mM in the ISF, 4.6 mM across the P4VP, 1.5 mM at the enzyme |
+| [`snapshot_curves.png`](docs/demo_assets/snapshot_curves.png) | the `I_electrode_40mV` response curve (t₉₀ ≈ 100 s), KPIs, per-frame maxima, conservation |
 
 ---
 

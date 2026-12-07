@@ -2,9 +2,11 @@
 
 This reference is for the `physim-modeling` skill. It gives the governing
 equations, the kinetic laws, the characteristic numbers and the optimization
-levers for the four canonical sensor families that PhySim-MCP v1 targets. Use
-it to *propose* a model during the interview — and always label every value you
-take from it as a literature default awaiting user confirmation.
+levers for the four canonical sensor families that PhySim-MCP v1 targets, plus
+one fully worked second/third-generation CGM case study (§4) that combines all
+of the machinery at once. Use it to *propose* a model during the interview — and
+always label every value you take from it as a literature default awaiting user
+confirmation.
 
 Everything is written in SI. Ion concentrations are $c_i$ in mol/m³, surface
 coverage is dimensionless ($0 \le \theta_k \le 1$), and surface inventory is
@@ -335,7 +337,250 @@ diffusivity via hydrogel cross-linking/porosity, membrane permselectivity
 
 ---
 
-## 4. Catalytic / adsorption surface-coverage sensors
+## 4. Case Study: Second/Third-Generation "Wired-Enzyme" CGM Sensor — P4VP Diffusion-Limiting Membrane + GOx + Os Redox Polymer Mediator at +40 mV on Carbon Electrode
+
+**Physics.** A continuous glucose monitor (CGM) filament is a *two-region*
+enzyme electrode. The inner region is a cross-linked **glucose oxidase (GOx) +
+osmium redox-polymer** hydrogel ("wired enzyme") in direct contact with the
+**carbon electrode**; the outer region is a cross-linked **poly(4-vinylpyridine)
+(P4VP)** membrane that faces the interstitial fluid (ISF). Glucose and oxygen
+diffuse in from the ISF, GOx oxidizes glucose and its reduced flavin
+$\text{FADH}_2$ is re-oxidized by *two competing electron acceptors*: the
+osmium centres ($\text{Os}^{3+}$) of the redox polymer and dissolved
+$\text{O}_2$. Only the osmium route reaches the electrode; the oxygen route
+makes $\text{H}_2\text{O}_2$ that the low operating potential cannot recover.
+This is the family that exercises *simultaneous* subdomain-restricted bulk
+fields, a codim-0 submesh for the mediator, and a codim-1 submesh for the
+electrode coverage.
+
+### 4.1 Multi-region subdomains
+
+| Subdomain | Thickness (typical) | Role |
+| --- | --- | --- |
+| `P4VPMembrane` (outer) | 5–40 µm | cross-linked P4VP: **limits glucose permeability** $D_{G,\text{p4vp}}\ll D_{G,\text{enz}}$, keeps **high oxygen permeability** $D_{O_2,\text{p4vp}}\simeq D_{O_2,\text{enz}}$, retains the Os polymer/GOx and Donnan-excludes anionic interferents |
+| `EnzymeOsLayer` (inner) | 5–20 µm | cross-linked GOx + Os(bpy)$_2$(vinylimidazole) redox polymer on `CarbonElectrode`; where the enzymatic and electron-transfer kinetics live |
+| `CarbonElectrode` | substrate | inert electron sink (no species); its top face $y=0$ is the codim-1 `EnzymeElectrodeInterface` |
+
+The membrane is not cosmetic: it is the **design variable that buys linearity**.
+At 5–30 mM physiological glucose and $K_{M,G}\approx2$–5 mM the bare enzyme
+layer would be 90–100 % saturated (zero-order, response flattens). Lowering
+$D_{G,\text{p4vp}}$ by 1–3 orders of magnitude drops the glucose concentration
+that actually reaches the GOx into the $K_{M,G}$ window, so the sensor stays
+approximately first-order over the whole clinical range — at the price of a
+slower $t_{90}$ and a smaller signal.
+
+### 4.2 Subdomain-restricted fields and submeshes
+
+| Field | Support | Kind | Boundary data |
+| --- | --- | --- | --- |
+| $c_G$ | `EnzymeOsLayer` ∪ `P4VPMembrane` | codim-0 submesh (the union) | Dirichlet $c_{G,\text{isf}}$ on `Top`, zero flux elsewhere |
+| $c_{O_2}$ | `EnzymeOsLayer` ∪ `P4VPMembrane` | codim-0 submesh (the union) | Dirichlet $c_{O_2,\text{isf}}$ on `Top` |
+| $c_{\text{Os,red}}$ | `EnzymeOsLayer` **only** | codim-0 submesh (**strictly** the enzyme layer) | electrode flux at `EnzymeElectrodeInterface` |
+| $\theta_{\text{Os}}$ | `EnzymeElectrodeInterface` ($y=0$) | codim-1 facet submesh | surface kinetics + surface diffusion $D_s>0$ |
+
+Two implementation points matter:
+
+* the diffusivity of $c_G$ is **piecewise in the subdomain union**, i.e. one field
+  with a position-dependent coefficient,
+  $D_G(\mathbf x)=D_{G,\text{p4vp}}+\big(D_{G,\text{enz}}-D_{G,\text{p4vp}}\big)\,(1-h(y))$
+  with a smooth interphase step $h(y)=1/(1+e^{(y-y_{\text{if}})/\delta})$ of width
+  $\delta\approx1$–2 µm (a co-cross-linked interphase is physically realistic and
+  avoids a discontinuous coefficient that no conformal mesh resolves). Do **not**
+  split $c_G$ into two fields with manual interface flux laws: the single-field
+  form keeps continuity and flux conservation exact by construction;
+* $c_{\text{Os,red}}$ must **not** be declared on the union: the Os polymer is
+  covalently cross-linked into the enzyme layer, so a field that spans the P4VP
+  membrane would invent mediator transport through a phase where it does not
+  exist. PhySim-MCP builds exactly one codim-0 submesh per distinct subdomain
+  union, so this restriction is free.
+
+### 4.3 Enzyme kinetics with two competing electron acceptors
+
+Michaelis–Menten glucose turnover, with the fraction of reduced
+$\text{GOx(FADH}_2)$ that is re-oxidized by osmium ($f_{\text{Os}}$) or by
+oxygen ($f_{O_2}$) set by competitive second-order rates:
+
+$$R_{\text{GOx}} = \frac{V_{\max}\,c_G}{K_{M,G}+c_G},\qquad
+f_{\text{Os}} = \frac{k_{\text{Os}}\big(c_{\text{Os,tot}}-c_{\text{Os,red}}\big)}{k_{\text{Os}}\big(c_{\text{Os,tot}}-c_{\text{Os,red}}\big)+k_{O_2}c_{O_2}},\qquad
+f_{O_2} = 1-f_{\text{Os}}$$
+
+$$\frac{\partial c_G}{\partial t}=\nabla\!\cdot\!\big(D_G\nabla c_G\big)-R_{\text{GOx}}
+\qquad\text{in } \texttt{EnzymeOsLayer}$$
+
+$$\frac{\partial c_{O_2}}{\partial t}=\nabla\!\cdot\!\big(D_{O_2}\nabla c_{O_2}\big)-f_{O_2}R_{\text{GOx}}$$
+
+$$\frac{\partial c_{\text{Os,red}}}{\partial t}=\nabla\!\cdot\!\big(D_{\text{Os}}\nabla c_{\text{Os,red}}\big)+2\,f_{\text{Os}}R_{\text{GOx}}
+\qquad\text{in } \texttt{EnzymeOsLayer}$$
+
+(two electrons per glucose: FADH$_2$→FAD delivers one electron per Os centre, and
+$\text{Os}^{2+}$ is regenerated at the electrode; the factor 2 is the
+`stoichiometry` of the mediator source law).
+
+**Electrode at $+40$ mV.** The Os$^{3+}$/Os$^{2+}$ couple of a low-potential
+wired polymer has $E^{\circ}_{\text{Os}}\approx-0.1$ V vs Ag/AgCl, so
+$E_{\text{app}}=+40$ mV gives an overpotential $\eta_{\text{Os}}=E_{\text{app}}-E^{\circ}_{\text{Os}}\approx+140$ mV
+and the heterogeneous oxidation of arriving mediator is driven hard:
+
+$$J_{\text{elec}}=k_{\text{ex}}\,c_{\text{Os,red}}\big|_{\Gamma}\,(1-\theta_{\text{Os}})
+\quad\Big[\tfrac{\text{mol}}{\text{m}^2\cdot\text{s}}\Big],\qquad
+k_{\text{ET}}(E)=k_{\text{ET}}^{0}\exp\!\Big(\frac{\alpha nF\,(E_{\text{app}}-E^{\circ}_{\text{Os}})}{RT}\Big)$$
+
+$$\Gamma_{\text{elec}}\frac{\partial\theta_{\text{Os}}}{\partial t}
+-\nabla_\Gamma\!\cdot\!\big(\Gamma_{\text{elec}}D_s\nabla_\Gamma\theta_{\text{Os}}\big)
+= J_{\text{elec}}-\Gamma_{\text{elec}}\,k_{\text{ET}}(E)\,\theta_{\text{Os}}$$
+
+$$i_{40\,\text{mV}} = nF\,\Gamma_{\text{elec}}k_{\text{ET}}(E)\,\theta_{\text{Os}}
+\qquad\Big[\tfrac{\text{A}}{\text{m}^2}\Big],
+\qquad I(t)=nF\!\int_{\Gamma_{\text{elec}}}\!J_{\text{elec}}\,dS$$
+
+with $\theta_{\text{Os}}$ the fraction of electrode-proximal redox sites holding
+an electron (reduced); $\theta_{\text{Os}}\to0$ means every site is available
+and the electrode reaction is *not* site-limited. Note the two consistent flux
+conventions: the bulk `boundary_flux` law $J_{\text{elec}}$ is **molar**
+(mol/(m²·s)) and carries no $\Gamma_{\max}$, while the coverage
+`surface_source` is a **rate** (1/s) that PhySim-MCP multiplies by
+$\Gamma_{\text{elec}}$ internally.
+
+**Why $+40$ mV cannot oxidize $\text{H}_2\text{O}_2$ — and why that loses
+electrons.** On carbon, $\text{H}_2\text{O}_2$ is oxidized only at
+$\approx+0.6$…$+0.7$ V vs Ag/AgCl (the 2e⁻ $\text{O}_2/\text{H}_2\text{O}_2$
+couple needs a large overpotential on an unactivated surface). Holding the
+electrode at $+40$ mV — deliberately below the $+0.2$…$+0.4$ V onset of
+ascorbic acid, uric acid and acetaminophen, so that they contribute no faradaic
+current — therefore makes $\text{H}_2\text{O}_2$ **electro-inactive**: it
+diffuses away and is never re-oxidized. $\text{H}_2\text{O}_2$ is also not a
+mediator of the Os couple, so it cannot hand its electrons to the Os polymer
+either. Consequences:
+
+* the measured current is carried by **only** the osmium-mediated fraction,
+  $I = 2F\!\int f_{\text{Os}}R_{\text{GOx}}\,dV$ (per unit depth/area), because
+  every $\text{Os}^{2+}$ created in the layer must eventually deliver its
+  electron to the carbon;
+* every electron that reaches $\text{O}_2$, $f_{O_2}R_{\text{GOx}}$, is
+  **permanently lost** from the $+40$ mV faradaic current — it is not a delay,
+  it is a bias, and because $c_{O_2}$ in ISF varies (2–10 % of $c_G$, and
+  subject to perfusion/vasoconstriction), it is also a **drift** mechanism and
+  an apparent oxygen "interference";
+* consequently the design rule is not "operate in O$_2$ limitation" (a CGM
+  cannot control tissue pO$_2$) but $\gamma_{O_2}\ll1$ via a high Os loading,
+  see §4.4.
+
+### 4.4 Dimensionless numbers
+
+| Number | Definition | Design reading |
+| --- | --- | --- |
+| $Da_G=\phi_G^2$ | $\dfrac{V_{\max}L_{\text{enz}}^2}{K_{M,G}D_{G,\text{enz}}}$ | enzyme layer only: $\phi_G\lesssim1$ means glucose is consumed *uniformly*, no wasted outer shell; $\phi_G\gg1$ would mean the enzyme is starved at the electrode side |
+| $\phi_G$ | $L_{\text{enz}}\sqrt{V_{\max}/(K_{M,G}D_{G,\text{enz}})}$ | same, Thiele form |
+| $Bi_m$ | $\dfrac{D_{G,\text{p4vp}}\,L_{\text{enz}}}{D_{G,\text{enz}}\,L_{\text{p4vp}}}$ | **membrane Biot number** = membrane permeance / enzyme-layer permeance. $Bi_m\ll1$: the membrane owns the mass-transfer resistance (linear, glucose-limited sensor); $Bi_m\gg1$: the enzyme layer is the bottleneck and saturates at high $c_G$ |
+| $Da_{\text{Os}}$ | $\dfrac{2f_{\text{Os}}R_{\text{GOx,max}}L_{\text{enz}}^2}{c_{\text{Os,tot}}D_{\text{Os}}}$ | mediator generation / electron-hopping capability. $\gtrsim1$ lets $c_{\text{Os,red}}$ build to a sizeable fraction of $c_{\text{Os,tot}}$, which *feeds back* into $f_{\text{Os}}$ and can throttle the current |
+| $\gamma_{O_2}$ | $\dfrac{k_{O_2}c_{O_2}}{k_{\text{Os}}c_{\text{Os,tot}}}$ | oxygen competition. $\gamma_{O_2}\ll1$ → the parasitic branch is negligible; $\gamma_{O_2}\gtrsim0.1$ → measurable pO$_2$ sensitivity and lost signal. Note it is *proportional* to $c_{O_2}$, so an O$_2$-permeable membrane slightly **hurts** here even though it helps enzyme kinetics elsewhere |
+| $\theta_{\text{ss}}=\dfrac{J_{\text{elec}}}{\Gamma_{\text{elec}}k_{\text{ET}}(E)}$ | site occupancy | site turnover number; $\theta_{\text{ss}}\ll1$ → the electrode extracts every arriving electron (transport-limited), $\theta_{\text{ss}}\to1$ → the electrode kinetics limit the current and $\partial i/\partial E$ matters |
+| $t_{90}$ | — | dominated by the **membrane** diffusion time $\approx L_{\text{p4vp}}^2/D_{G,\text{p4vp}}$, not by the enzyme layer |
+
+**Worked numbers** for the shipped demo (`cgm_p4vp_os_sensor`, 15 µm enzyme
+layer, 25 µm P4VP, $c_{G,\text{isf}}=10$ mM, $c_{O_2,\text{isf}}=0.2$ mM):
+
+* $D_{G,\text{enz}}=2.5\times10^{-10}$, $D_{G,\text{p4vp}}=5\times10^{-12}$ m²/s →
+  $Bi_m=1.2\times10^{-2}$: 99 % of the glucose drop is across the P4VP;
+* $V_{\max}=0.6$ mol/(m³·s), $K_{M,G}=4$ mM → $\phi_G=0.37$: the enzyme layer is
+  reaction-limited, so glucose is eaten evenly and $c_G$ falls 10 → 1.5 mM;
+* $c_{G,\text{enz}}\approx1.5$ mM vs $K_{M,G}=4$ mM → 37 % saturation: the
+  calibration curve is nearly linear over 5–30 mM instead of flattening;
+* $c_{\text{Os,tot}}=20$ mM, $k_{\text{Os}}=10^4$, $k_{O_2}=2\times10^3$
+  m³/(mol·s) → $\gamma_{O_2}=4\times10^{-3}$: only ~0.1 % of the electrons are
+  lost to $\text{H}_2\text{O}_2$ and $c_{O_2}$ drops by 0.1 % across the stack;
+* $D_{\text{Os}}=10^{-11}$ m²/s → $Da_{\text{Os}}\approx0.4$, so
+  $c_{\text{Os,red}}$ reaches ~20 % of $c_{\text{Os,tot}}$ before the electrode;
+* $\theta_{\text{ss}}\sim10^{-4}$: the electrode sites turn over fast and the
+  $+40$ mV current is glucose-supply limited.
+
+### 4.5 PhySim-MCP mapping
+
+```json
+{
+  "subdomains": [{"name": "CarbonElectrode"}, {"name": "EnzymeOsLayer"},
+                 {"name": "P4VPMembrane"}],
+  "interfaces": [
+    {"name": "P4VPEnzymeInterface", "plus_domain": "P4VPMembrane",
+     "minus_domain": "EnzymeOsLayer", "species_sides": {"c_G": "both", "c_O2": "both"}},
+    {"name": "EnzymeElectrodeInterface", "plus_domain": "EnzymeOsLayer",
+     "minus_domain": "CarbonElectrode", "coupling": "one_sided_exchange",
+     "species_sides": {"c_Os_red": "plus"}}
+  ],
+  "bulk_fields": [
+    {"name": "c_G", "domains": ["EnzymeOsLayer", "P4VPMembrane"],
+     "unit": "mol/m^3",
+     "diffusivity": "D_G_p4vp + (D_G_enz - D_G_p4vp) * (1/(1 + exp((y - L_enz_if)/delta_p4vp)))",
+     "initial_value": 0.0},
+    {"name": "c_O2", "domains": ["EnzymeOsLayer", "P4VPMembrane"],
+     "unit": "mol/m^3", "diffusivity": "D_O2", "initial_value": "c_O2_isf"},
+    {"name": "c_Os_red", "domains": ["EnzymeOsLayer"],
+     "unit": "mol/m^3", "diffusivity": "D_Os", "initial_value": 0.0}
+  ],
+  "surface_fields": [
+    {"name": "theta_Os", "interface": "EnzymeElectrodeInterface",
+     "representation": "coverage",
+     "gamma_max": {"name": "Gamma_elec", "value": 2.0e-6, "unit": "mol/m^2"},
+     "surface_diffusivity": "D_s", "initial_value": 0.0}
+  ],
+  "rate_laws": [
+    {"kind": "bulk_source", "target_field": "c_G", "domain_or_interface": "EnzymeOsLayer",
+     "expr": "-V_max * c_G / (K_M_G + c_G)", "unit": "mol/(m^3*s)"},
+    {"kind": "bulk_source", "target_field": "c_O2", "domain_or_interface": "EnzymeOsLayer",
+     "expr": "-(V_max * c_G / (K_M_G + c_G)) * k_O2 * c_O2 / (k_Os * (c_Os_tot - c_Os_red) + k_O2 * c_O2)",
+     "unit": "mol/(m^3*s)"},
+    {"kind": "bulk_source", "target_field": "c_Os_red", "domain_or_interface": "EnzymeOsLayer",
+     "stoichiometry": 2.0,
+     "expr": "(V_max * c_G / (K_M_G + c_G)) * k_Os * (c_Os_tot - c_Os_red) / (k_Os * (c_Os_tot - c_Os_red) + k_O2 * c_O2)",
+     "unit": "mol/(m^3*s)"},
+    {"kind": "boundary_flux", "target_field": "c_Os_red",
+     "domain_or_interface": "EnzymeElectrodeInterface", "side": "plus",
+     "expr": "k_ex * c_Os_red * (1 - theta_Os)", "unit": "mol/(m^2*s)"},
+    {"kind": "surface_source", "target_field": "theta_Os",
+     "domain_or_interface": "EnzymeElectrodeInterface",
+     "expr": "-k_ET0 * exp(alpha_a * n_e * F_const * (E_app - E0_Os) / (R_gas * T_op)) * theta_Os",
+     "unit": "1/s"}
+  ],
+  "bcs": [{"field": "c_G", "boundary": "Top", "kind": "dirichlet", "expr": "c_G_isf"},
+          {"field": "c_O2", "boundary": "Top", "kind": "dirichlet", "expr": "c_O2_isf"}],
+  "observables": [
+    {"name": "I_electrode_40mV", "kind": "boundary_flux", "field": "c_Os_red",
+     "region": "EnzymeElectrodeInterface", "unit": "A", "scale": 9.6485332},
+    {"name": "theta_Os_bar", "kind": "surface_average", "field": "theta_Os",
+     "region": "EnzymeElectrodeInterface", "unit": "1"},
+    {"name": "c_G_enz_avg", "kind": "volume_average", "field": "c_G",
+     "region": "EnzymeOsLayer", "unit": "mol/m^3"}
+  ]
+}
+```
+
+(`scale = nF·W_x·\text{depth}` converts the per-unit-depth flux integral into
+amperes for one $100\times100$ µm electrode patch; the flux law and the
+`surface_source` deliberately use the two different unit conventions of §0.)
+
+### 4.6 Optimization levers
+
+| Lever | Spec / geometry | Typical range | Effect |
+| --- | --- | --- | --- |
+| P4VP thickness | geometry `l_p4vp` (geometry sweep) | 5–40 µm | thicker → linear over a wider $c_G$ range, lower signal, **slower $t_{90}$** (sweep it as a geometry lever) |
+| P4VP cross-linking | `D_G_p4vp` | $10^{-13}$–$10^{-10}$ m²/s | the linearity/speed knob: $Bi_m$ scales with it |
+| Os loading | `c_Os_tot` | 1–100 mol/m³ | raises $f_{\text{Os}}$ (kills the O$_2$ branch) and $D_{\text{Os}}$ (self-exchange hopping), but leaching/plasticising above ~0.1 M |
+| Enzyme layer thickness | geometry `l_enz` | 2–20 µm | thinner → faster and better $\phi_G$, fewer wired enzymes → lower signal |
+| Enzyme loading | `V_max` | 0.05–10 mol/(m³·s) | raises signal until $\phi_G>1$ wastes the inner enzyme |
+| Operating potential | `E_app` | −50…+100 mV | $+40$ mV is the interferent floor; lower it further only while $\theta_{\text{ss}}\ll1$ |
+| O$_2$ competition | `k_O2`/`k_Os`, `c_O2_isf` | — | the pO$_2$ drift lever; $\gamma_{O_2}\ll1$ is the design target |
+| Electrode sites | `Gamma_elec`, `D_s` | $10^{-7}$–$10^{-5}$ mol/m² | sets $\theta_{\text{ss}}$ and how fast the coverage redistributes along the electrode |
+
+**Validation habits for this family.** (1) Confirm $\theta_{\text{Os}}\in[0,1]$
+and that increasing $c_{\text{Os,tot}}$ does not push $c_{\text{Os,red}}$ above
+it. (2) Confirm the current is *linear* in $c_{G,\text{isf}}$ over 5–30 mM
+before promising a calibration. (3) Check that the O$_2$ loss $f_{O_2}$ stays
+below the accuracy budget — and report it, since it is invisible in the
+measured current by construction at $+40$ mV.
+
+---
+
+## 5. Catalytic / adsorption surface-coverage sensors
 
 **Physics.** The sensing surface is a catalytic or adsorptive interface: analyte
 adsorbs, may competitively displace a second species, may diffuse along the
@@ -440,7 +685,7 @@ promoter or poison species for selectivity ratios.
 
 ---
 
-## 5. Dimensionless-number quick guide (all families)
+## 6. Dimensionless-number quick guide (all families)
 
 | Number | Formula | Small value means | Large value means |
 | --- | --- | --- | --- |
@@ -450,6 +695,9 @@ promoter or poison species for selectivity ratios.
 | Biot $Bi_T$ | $hL/k$ | uniform $T$ ($T$ is a lumped unknown) | internal gradients matter |
 | Biot $Bi_m$ | $h_mL/D$ | external mass-transfer (surface-film) limited | internal-diffusion limited |
 | Thiele $\phi$ | $L\sqrt{V_{\max}/(K_MD)}$ | enzyme fully used | enzyme under-used (outer shell only) |
+| Membrane Biot $Bi_m$ | $D_{G,\text{mem}}L_{\text{enz}}/(D_{G,\text{enz}}L_{\text{mem}})$ | the outer membrane owns the resistance → linear, glucose-limited CGM | enzyme layer is the bottleneck → saturates at high $c_G$ |
+| Oxygen competition $\gamma_{O_2}$ | $k_{O_2}c_{O_2}/(k_{\text{Os}}c_{\text{Os,tot}})$ | Os route wins, no pO$_2$ drift, H$_2$O$_2$ loss negligible | O$_2$ steals electrons: lost signal + pO$_2$ sensitivity |
+| Mediator Damköhler $Da_{\text{Os}}$ | $2f_{\text{Os}}R_{\text{GOx}}L^2/(c_{\text{Os,tot}}D_{\text{Os}})$ | hopping is fast, $c_{\text{Os,red}}\ll c_{\text{Os,tot}}$ | mediator builds up and throttles $f_{\text{Os}}$ |
 | Surface capacity | $\Gamma_{\max}/(cL)$ | surface traces the bulk | surface depletes the bulk (adds a storage time) |
 | Time-scale ratio | $\tau_{\text{ads}}/\tau_{\text{diff}}$ | fast surface, diffusion sets $t_{90}$ | slow surface, kinetics set $t_{90}$ |
 
@@ -470,7 +718,7 @@ justification*, then confirmed by the user before `symbolic_confirm`.
 
 ---
 
-## 6. Material & geometry optimization levers (sweep design)
+## 7. Material & geometry optimization levers (sweep design)
 
 When the user asks "how do I make this sensor better", propose a
 `sweep_envelope` over the levers that the model actually resolves:
@@ -481,6 +729,10 @@ When the user asks "how do I make this sensor better", propose a
 | Electrode radius / area | geometry `elec_r` | 10 µm–2 mm | linear in current / signal |
 | Diffusivity (porosity) | `D_A` | 1e-11–1e-8 m²/s | sets $\tau_{\text{diff}}$ and $Da$ |
 | Enzyme loading | `V_max` | 1e-3–1e3 mol/(m³·s) | raises signal until $\phi\gg1$ |
+| Diffusion-limiting membrane thickness | geometry `l_p4vp` / `l_mem` | 5–40 µm | thicker → linear over a wider range, lower signal, slower $t_{90}$ |
+| Membrane permeability | `D_G_p4vp` | 1e-13–1e-10 m²/s | sets $Bi_m$: the linearity-vs-speed knob for a CGM |
+| Redox-mediator loading | `c_Os_tot` | 1–100 mol/m³ | raises $f_{\text{Os}}$ (kills the O$_2$ branch) and the hopping $D_{\text{Os}}$ |
+| Operating potential | `E_app` | −50…+100 mV | interferent floor vs complete mediator oxidation ($\theta_{\text{ss}}\ll1$) |
 | Site density | `Gamma_max` | 1e-9–1e-5 mol/m² | raises $\bar\theta$ and storage time |
 | Adsorption affinity | `k_ads`, `k_des` | 1e-2–1e4, 1e-4–1e2 | shifts $K$, selectivity and recovery |
 | Operating temperature | `T_amb` / `q_joule` | 250–500 K | Arrhenius: sensitivity vs recovery |
