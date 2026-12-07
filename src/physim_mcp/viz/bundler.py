@@ -267,8 +267,36 @@ def _plan_hashes(run_dir: Path) -> tuple[str, str]:
     return "", ""
 
 
+def _is_sweep_run(
+    manifest: RunManifest, run_dir: Path, payload: Mapping[str, Any] | None = None
+) -> bool:
+    """True only for a real multi-point sweep run.
+
+    Every ordinary single-run manifest also records ``total_points = 1`` and
+    ``completed_points = 1``, so those counters cannot be used to classify a
+    run.  A sweep is identified by its mode, its published ``points`` table or
+    the presence of per-point directories.
+    """
+    if str(manifest.mode or "").strip().lower() == "sweep":
+        return True
+    if payload is None:
+        payload = {}
+        manifest_path = Path(run_dir) / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                payload = read_json(manifest_path)
+            except (json.JSONDecodeError, OSError, ValueError):
+                payload = {}
+    if payload.get("points"):
+        return True
+    return (Path(run_dir) / "points").is_dir()
+
+
 def _check_project_hashes(
-    project_dir: Path, manifest: RunManifest, run_dir: Path
+    project_dir: Path,
+    manifest: RunManifest,
+    run_dir: Path,
+    payload: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Reject stale runs whose hashes disagree with the current project record."""
     project_path = Path(project_dir) / "project.json"
@@ -287,11 +315,10 @@ def _check_project_hashes(
     # A multi-point sweep records the *approved baseline* identity on its own
     # manifest.  Falling back to ``point_000/plan.json`` would compare the
     # mutated first grid point (e.g. a reversed parameter grid) with the
-    # project hashes and reject a perfectly valid sweep as stale.
-    is_sweep = str(manifest.mode or "") == "sweep" or bool(
-        manifest.total_points or manifest.completed_points
-    )
-    if is_sweep:
+    # project hashes and reject a perfectly valid sweep as stale.  A *single*
+    # run, on the other hand, may legitimately rely on its frozen plan when an
+    # older manifest did not record the hashes.
+    if _is_sweep_run(manifest, run_dir, payload):
         plan_spec, plan_mesh = "", ""
     else:
         plan_spec, plan_mesh = _plan_hashes(run_dir)
@@ -306,10 +333,11 @@ def _check_project_hashes(
         if not expected:
             continue
         if not actual:
-            warnings.append(
-                f"run records no {recorded}; could not prove it matches project.json"
+            raise ManifestIncompleteError(
+                f"run {manifest.run_id or run_dir.name!r} cannot be visualized: it "
+                f"records no {recorded} and no plan hash could be read, so it cannot "
+                "be proven to match the current project (re-run the simulation)"
             )
-            continue
         if actual != expected:
             raise ManifestIncompleteError(
                 f"run {manifest.run_id or run_dir.name!r} cannot be visualized: its "
@@ -1360,7 +1388,9 @@ def build_viz_bundle(
     """
     project_dir = Path(project_dir)
     manifest, run_dir, manifest_payload = _load_manifest(project_dir, run_id)
-    hash_warnings = _check_project_hashes(project_dir, manifest, run_dir)
+    hash_warnings = _check_project_hashes(
+        project_dir, manifest, run_dir, manifest_payload
+    )
 
     fields_dir, point_dir = _locate_fields(run_dir, manifest)
     if fields_dir is None:
@@ -1862,8 +1892,10 @@ def load_bundle(project_dir: Path | str, run_id: str | None = None) -> VizBundle
         return None
 
     # 1. Revalidate the manifest (status + hashes against project.json).
-    manifest, run_dir, _ = _load_manifest(project_dir, resolved_run)
-    _check_project_hashes(project_dir, manifest, run_dir)
+    manifest, run_dir, cached_manifest_payload = _load_manifest(
+        project_dir, resolved_run
+    )
+    _check_project_hashes(project_dir, manifest, run_dir, cached_manifest_payload)
 
     try:
         bundle = VizBundle.model_validate(payload)

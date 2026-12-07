@@ -1133,6 +1133,60 @@ class _WeakFormGenerator:
                 f"{self._integral(integrand, measure, weight=weight)}"
             )
 
+    def _dirichlet_flux_integrand(
+        self, bc_index: int, bc: Any, field_name: str
+    ) -> str | None:
+        """Physical outward diffusive flux ``-D grad(u) . n`` on an essential BC.
+
+        This is what a Dirichlet boundary actually exchanges, and it is
+        *independent* of the transient storage and volumetric sources that the
+        unconstrained residual row also contains.  Interior-facet (interface)
+        essentials have no exterior normal, so they are skipped.
+        """
+        if bc.boundary in self.interface_by_name:
+            return None
+        if field_name == "T":
+            coefficient = self._emit(
+                self.spec.thermal.k, _EmitContext(path="thermal.k")
+            )
+            value = 'ctx.functions["T"]'
+        else:
+            field = next(
+                (item for item in self.bulk_fields if item.name == field_name), None
+            )
+            if field is None:
+                return None
+            coefficient = self._emit(
+                field.diffusivity,
+                _EmitContext(path=f"diffusivity of {field_name}"),
+            )
+            value = f"ctx.functions[{_quote(field_name)}]"
+        return (
+            f"-1 * ufl.dot(({coefficient}) * ufl.grad({value}), "
+            "ufl.FacetNormal(ctx.mesh))"
+        )
+
+    def _append_dirichlet_flux_conservation(
+        self, field_name: str, key_prefix: str, weight: str | None
+    ) -> None:
+        """Add the outward diffusive flux through every Dirichlet boundary."""
+        for bc_index, bc in enumerate(self.spec.bcs):
+            if bc.kind != "dirichlet":
+                continue
+            if bc.field != field_name and not (
+                field_name == "T" and bc.field in _TEMPERATURE_ALIASES
+            ):
+                continue
+            integrand = self._dirichlet_flux_integrand(bc_index, bc, field_name)
+            if integrand is None:
+                continue
+            measure = self._term_measure(bc.boundary)
+            self.body.append(
+                f"    conservation["
+                f"{_quote(f'{key_prefix}_dirichlet_bc{bc_index}')}] = "
+                f"{self._integral(integrand, measure, weight=weight)}"
+            )
+
     def _conservation_has_dirichlet_bc(self) -> dict[str, bool]:
         """Fields whose essential BC makes the discrete balance an *open* system."""
         fields: dict[str, bool] = {}
@@ -1206,9 +1260,15 @@ class _WeakFormGenerator:
                 )
 
             # Natural (Neumann/nonlinear_flux/robin) BCSpec fluxes are part of
-            # the same outward-flux bookkeeping as declared boundary_flux laws.
+            # the same outward-flux bookkeeping as declared boundary_flux laws,
+            # and an essential (Dirichlet) boundary contributes its *physical*
+            # outward diffusive flux - not the residual row, which would also
+            # contain transient storage and volumetric source terms.
             self._append_bc_flux_conservation(
                 "conservation", name, f"bulk_{name}_flux", weight
+            )
+            self._append_dirichlet_flux_conservation(
+                name, f"bulk_{name}_flux", weight
             )
 
         if self.thermal_active:
@@ -1223,6 +1283,7 @@ class _WeakFormGenerator:
             self._append_bc_flux_conservation(
                 "conservation", "T", "thermal_flux", weight
             )
+            self._append_dirichlet_flux_conservation("T", "thermal_flux", weight)
 
         if self.is_1d:
             return True

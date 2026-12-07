@@ -1402,3 +1402,114 @@ def test_tetrahedral_exterior_tags_follow_source_cells(tmp_path: Path):
     assert stored.tolist() == expected.tolist()
     assert set(stored.tolist()) == {7, 11}
     assert stored.size > tags.size
+
+
+# ---------------------------------------------------------------------------
+# Fix round: single runs are not sweeps
+# ---------------------------------------------------------------------------
+
+
+def test_single_run_uses_plan_hashes_and_is_not_mistaken_for_a_sweep(tmp_path: Path):
+    """A single run records ``total_points = 1``; that must not mean "sweep"."""
+    project_dir = tmp_path / "single"
+    run_id = "single-run"
+    run_dir = project_dir / "runs" / run_id
+    points, cells = _grid_2d(2)
+    _write_project(project_dir, last_run_id=run_id)
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": cells,
+                "fields": {"c_A": _transient_frames(len(points), frames=2)},
+            }
+        ],
+        scalars={"S_inf": [0.1, 0.5]},
+        times=[0.0, 1.0],
+    )
+    # Older manifest: no spec/mesh hashes, but the frozen plan carries them.
+    _write_manifest(run_dir, spec_hash="", mesh_hash="")
+    (run_dir / "plan.json").write_text(
+        json.dumps({"spec_hash": SPEC_HASH, "mesh_hash": MESH_HASH}), encoding="utf-8"
+    )
+    bundle, _snapshots = build_viz_bundle(project_dir, run_id)
+    assert bundle.run_id == run_id
+    assert bundle.hashes["spec_hash"] == SPEC_HASH
+    assert bundle.hashes["mesh_hash"] == MESH_HASH
+
+
+def test_single_run_without_any_provable_hash_is_rejected(tmp_path: Path):
+    """A single run with neither manifest nor plan hashes cannot be visualized."""
+    project_dir = tmp_path / "single-missing"
+    run_id = "no-hash-run"
+    run_dir = project_dir / "runs" / run_id
+    points, cells = _grid_2d(2)
+    _write_project(project_dir, last_run_id=run_id)
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": cells,
+                "fields": {"c_A": _transient_frames(len(points), frames=2)},
+            }
+        ],
+        scalars={"S_inf": [0.1, 0.5]},
+        times=[0.0, 1.0],
+    )
+    _write_manifest(run_dir, spec_hash="", mesh_hash="")
+    with pytest.raises(ManifestIncompleteError) as failure:
+        build_viz_bundle(project_dir, run_id)
+    message = str(failure.value)
+    assert "records no spec_hash" in message
+    assert "re-run the simulation" in message
+
+
+def test_sweep_with_one_point_keeps_the_baseline_hashes(tmp_path: Path):
+    """A sweep is classified by mode/points, never by its point counters."""
+    project_dir = tmp_path / "sweep-one"
+    run_id = "sweep-one-point"
+    run_dir = project_dir / "runs" / run_id
+    points, cells = _grid_2d(2)
+    _write_project(project_dir, last_run_id=run_id)
+    _write_fields(
+        run_dir,
+        meshes=[
+            {
+                "mesh_key": "parent",
+                "kind": "parent",
+                "points": points,
+                "cells": cells,
+                "fields": {"c_A": _transient_frames(len(points), frames=2)},
+            }
+        ],
+        scalars={"S_inf": [0.1, 0.5]},
+        times=[0.0, 1.0],
+    )
+    # A single-point sweep: mode says sweeps, counters are both 1, and the
+    # manifest carries the approved baseline hashes.
+    _write_manifest(run_dir, mode="sweep")
+    payload = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert payload["total_points"] == 1 and payload["completed_points"] == 1
+    # A mutated first point would sit in point_000/plan.json; the sweep manifest
+    # must win instead of this fallback.
+    point_dir = run_dir / "points" / "point_000"
+    point_dir.mkdir(parents=True, exist_ok=True)
+    (point_dir / "plan.json").write_text(
+        json.dumps({"spec_hash": "mutated-point-spec", "mesh_hash": MESH_HASH}),
+        encoding="utf-8",
+    )
+    bundle, _snapshots = build_viz_bundle(project_dir, run_id)
+    assert bundle.run_id == run_id
+    assert bundle.hashes["spec_hash"] == SPEC_HASH
+
+    # ... and the same manifest without its own hashes fails closed.
+    _write_manifest(run_dir, mode="sweep", spec_hash="", mesh_hash="")
+    with pytest.raises(ManifestIncompleteError) as failure:
+        build_viz_bundle(project_dir, run_id)
+    assert "records no spec_hash" in str(failure.value)

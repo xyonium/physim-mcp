@@ -1470,3 +1470,94 @@ async def test_reversed_sweep_grid_still_visualizes(tmp_path):
         from physim_mcp.viz.daemon import stop_viewer_daemon
 
         stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_gate_b_hashes_the_files_when_artifacts_record_no_digests(tmp_path):
+    """An older mesh/geometry without recorded digests still fails closed.
+
+    ``geometry_confirm`` hashes the approved ``mesh/domain.msh`` and CAD files
+    itself, so the approval always carries the digests Gate B needs later.
+    """
+    from physim_mcp.store.workspace import WorkspaceStore
+
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        built = await _call(
+            mcp,
+            "geometry_build",
+            {"project_id": project_id, "mode": "gmsh_native", "payload": dict(NATIVE_1D)},
+        )
+        assert built["ok"], built
+        meshed = await _call(
+            mcp, "mesh_generate", {"project_id": project_id, "mesh_size": 2.5e-4}
+        )
+        assert meshed["ok"], meshed
+
+        # Simulate a mesh/geometry produced before file digests were recorded.
+        store = WorkspaceStore(tmp_path)
+        record = store.get_project(project_id)
+        record.mesh.predicate_report.pop("mesh_file_sha256", None)
+        record.mesh.predicate_report.pop("cad_file_sha256", None)
+        record.geometry.file_sha256 = {}
+        record.geometry.source_meta.pop("file_sha256", None)
+        store.save_project(record, record.revision)
+
+        confirmed = await _call(
+            mcp,
+            "geometry_confirm",
+            {"project_id": project_id, "note": "Mesh and BC map approved by the user."},
+        )
+        assert confirmed["ok"], confirmed
+        saved = _project_json(tmp_path, project_id)
+        metadata = saved["gate_b_approval"]["metadata"]
+        assert metadata["mesh_file_sha256"], metadata
+        assert metadata["cad_file_sha256"]["native_spec"], metadata
+        # The digests really are the on-disk bytes.
+        from physim_mcp.server.gates import sha256_file
+
+        assert metadata["mesh_file_sha256"] == sha256_file(
+            tmp_path / project_id / "mesh" / "domain.msh"
+        )
+        assert metadata["cad_file_sha256"]["native_spec"] == sha256_file(
+            tmp_path / project_id / "geometry" / "native_spec.json"
+        )
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_require_gate_b_rejects_an_approval_without_file_digests(tmp_path):
+    """Gate B fails closed when no mesh/CAD SHA-256 digest was ever recorded."""
+    from physim_mcp.store.workspace import WorkspaceStore
+
+    mcp = create_mcp_server(workspace_root=tmp_path)
+    project_id = await _new_validated_project(mcp)
+    try:
+        await _approve_gate_a(mcp, project_id)
+        await _approve_gate_b(mcp, project_id)
+
+        store = WorkspaceStore(tmp_path)
+        record = store.get_project(project_id)
+        approval = record.gate_b_approval
+        approval.metadata.pop("mesh_file_sha256", None)
+        approval.metadata.pop("cad_file_sha256", None)
+        record.mesh.predicate_report.pop("mesh_file_sha256", None)
+        record.mesh.predicate_report.pop("cad_file_sha256", None)
+        record.geometry.file_sha256 = {}
+        store.save_project(record, record.revision)
+
+        blocked = await _call(mcp, "sim_run", {"project_id": project_id})
+        assert blocked["ok"] is False
+        assert blocked["code"] == "gate_b_required"
+        assert "missing required mesh/CAD file SHA-256 digests" in blocked["error"]
+        assert "geometry_confirm" in blocked["error"]
+        assert not (tmp_path / ".runtime" / "jobs").exists()
+    finally:
+        from physim_mcp.viz.daemon import stop_viewer_daemon
+
+        stop_viewer_daemon(tmp_path)

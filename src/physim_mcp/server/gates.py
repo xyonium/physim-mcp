@@ -261,6 +261,88 @@ def _artifact_path(
     return target
 
 
+#: CAD files that define a geometry, in the order they are preferred.
+CAD_ARTIFACT_FILES: tuple[tuple[str, str], ...] = (
+    ("model_step", "model.step"),
+    ("model_sc", "model.sc"),
+    ("native_spec", "native_spec.json"),
+)
+
+
+def _geometry_cad_paths(
+    geometry: Any, project_dir: str | Path | None = None
+) -> dict[str, Path | None]:
+    """Recorded CAD file paths, with the project's conventional names as fallback."""
+    recorded = {
+        "model_sc": getattr(geometry, "model_sc", None),
+        "model_step": getattr(geometry, "model_step", None),
+        "native_spec": getattr(geometry, "native_spec_path", None),
+    }
+    paths: dict[str, Path | None] = {
+        key: _artifact_path(value, project_dir) for key, value in recorded.items()
+    }
+    if project_dir is not None:
+        geometry_dir = Path(project_dir).expanduser() / "geometry"
+        for key, filename in CAD_ARTIFACT_FILES:
+            if paths.get(key) is None:
+                candidate = geometry_dir / filename
+                if candidate.is_file():
+                    paths[key] = candidate
+    return paths
+
+
+def _compute_cad_digests(
+    geometry: Any, project_dir: str | Path | None
+) -> dict[str, str]:
+    """SHA-256 of every CAD file that exists on disk (never invents a digest)."""
+    digests: dict[str, str] = {}
+    for key, path in _geometry_cad_paths(geometry, project_dir).items():
+        if path is None or not Path(path).is_file():
+            continue
+        digests[key] = sha256_file(Path(path))
+    return digests
+
+
+def _recorded_gate_b_digests(
+    record: ProjectRecord, project_dir: str | Path | None
+) -> tuple[str, dict[str, str]]:
+    """The ``(mesh_sha, cad_digests)`` Gate B recorded (approval first)."""
+    approval = record.gate_b_approval
+    metadata = dict(getattr(approval, "metadata", None) or {}) if approval else {}
+    mesh_sha = str(metadata.get("mesh_file_sha256") or "")
+    cad_digests = {
+        str(key): str(value)
+        for key, value in dict(metadata.get("cad_file_sha256") or {}).items()
+        if value
+    }
+    mesh = record.mesh
+    report = dict(getattr(mesh, "predicate_report", None) or {}) if mesh else {}
+    mesh_sha = mesh_sha or _recorded_file_digest(report, "mesh_file_sha256")
+    if not cad_digests:
+        cad_digests = {
+            str(key): str(value)
+            for key, value in dict(report.get("cad_file_sha256") or {}).items()
+            if value
+        }
+    if not cad_digests:
+        geometry = record.geometry
+        cad_digests = {
+            str(key): str(value)
+            for key, value in dict(getattr(geometry, "file_sha256", {}) or {}).items()
+            if value
+        }
+    # Keep only keys that name an actual CAD artifact: a symbolic digest such as
+    # ``semantic`` must never satisfy the "a CAD file digest was recorded" rule.
+    # Known keys are kept even when their file is gone, so the verification below
+    # reports the missing file instead of silently skipping it.
+    if project_dir is not None and record.geometry is not None:
+        known = set(_geometry_cad_paths(record.geometry, project_dir))
+        cad_digests = {
+            key: value for key, value in cad_digests.items() if key in known
+        }
+    return mesh_sha, cad_digests
+
+
 def _verify_on_disk_file(
     *,
     label: str,
@@ -382,29 +464,40 @@ def require_gate_b(
         )
 
     # 3. File-level identity: the recorded SHA-256 of every artifact file must
-    # still describe the bytes on disk.
-    report = mesh.predicate_report or {}
-    recorded_mesh_sha = _recorded_file_digest(report, "mesh_file_sha256")
+    # still describe the bytes on disk.  Gate B fails *closed*: an approval that
+    # recorded no digest (or whose digests can no longer be established) cannot
+    # prove the bytes were not swapped, so it is rejected instead of trusted.
+    recorded_mesh_sha, cad_digests = _recorded_gate_b_digests(record, project_dir)
+    if project_dir is not None:
+        if not recorded_mesh_sha:
+            raise GateError(
+                "gate_b_required",
+                "Gate B approval is missing required mesh/CAD file SHA-256 digests; "
+                "re-run geometry_confirm",
+                gate="B",
+                details={"msh_path": str(msh_path)},
+            )
+        if not cad_digests:
+            raise GateError(
+                "gate_b_required",
+                "Gate B approval is missing required mesh/CAD file SHA-256 digests; "
+                "re-run geometry_confirm",
+                gate="B",
+                details={"mesh_file_sha256": recorded_mesh_sha},
+            )
     if recorded_mesh_sha:
         _verify_on_disk_file(
             label="mesh",
             path=_artifact_path(msh_path, project_dir),
             expected=recorded_mesh_sha,
         )
-    cad_digests = dict(report.get("cad_file_sha256") or {})
-    if not cad_digests:
-        cad_digests = dict(getattr(geometry, "file_sha256", {}) or {})
-    cad_paths = {
-        "model_sc": getattr(geometry, "model_sc", None),
-        "model_step": getattr(geometry, "model_step", None),
-        "native_spec": getattr(geometry, "native_spec_path", None),
-    }
+    cad_paths = _geometry_cad_paths(geometry, project_dir)
     for key, expected in cad_digests.items():
         if not expected:
             continue
         _verify_on_disk_file(
             label=f"CAD file {key}",
-            path=_artifact_path(cad_paths.get(key), project_dir),
+            path=cad_paths.get(key),
             expected=str(expected),
         )
     return approval
@@ -992,29 +1085,39 @@ async def confirm_gate_b(
         )
     # The approval binds the *bytes* on disk, not only the recorded hashes: a
     # file overwritten between mesh_generate and geometry_confirm cannot be
-    # approved silently.
-    report = record.mesh.predicate_report or {}
-    recorded_mesh_sha = _recorded_file_digest(report, "mesh_file_sha256")
-    if recorded_mesh_sha:
-        _verify_on_disk_file(
-            label="mesh",
-            path=_artifact_path(msh_path, project_path),
-            expected=recorded_mesh_sha,
-        )
+    # approved silently.  Gate B must always record a mesh digest, so when the
+    # artifact (or an older mesh built before digests were recorded) has none it
+    # is computed from the approved ``mesh/domain.msh`` right here - and a
+    # missing domain.msh aborts the confirmation.
     geometry = record.geometry
-    cad_digests = dict(report.get("cad_file_sha256") or {})
-    if not cad_digests and geometry is not None:
-        cad_digests = dict(getattr(geometry, "file_sha256", {}) or {})
-    cad_paths = {
-        "model_sc": getattr(geometry, "model_sc", None),
-        "model_step": getattr(geometry, "model_step", None),
-        "native_spec": getattr(geometry, "native_spec_path", None),
-    }
+    recorded_mesh_sha, cad_digests = _recorded_gate_b_digests(record, project_path)
+    mesh_path = _artifact_path(msh_path, project_path)
+    if not recorded_mesh_sha and mesh_path is not None and Path(mesh_path).is_file():
+        recorded_mesh_sha = sha256_file(Path(mesh_path))
+    if not cad_digests:
+        cad_digests = _compute_cad_digests(geometry, project_path)
+    if not recorded_mesh_sha and not cad_digests:
+        raise GateError(
+            "gate_b_required",
+            "Gate B requires recorded mesh/CAD file SHA-256 digests, but neither "
+            "mesh/domain.msh nor a CAD file (geometry/model.step, geometry/model.sc "
+            "or geometry/native_spec.json) could be hashed.",
+            gate="B",
+        )
+    if not recorded_mesh_sha:
+        raise GateError(
+            "gate_b_required",
+            "Gate B cannot record a mesh digest: mesh/domain.msh is missing at "
+            f"{mesh_path}. Re-run mesh_generate.",
+            gate="B",
+            details={"msh_path": str(mesh_path)},
+        )
+    cad_paths = _geometry_cad_paths(geometry, project_path)
     for key, expected in cad_digests.items():
         if expected:
             _verify_on_disk_file(
                 label=f"CAD file {key}",
-                path=_artifact_path(cad_paths.get(key), project_path),
+                path=cad_paths.get(key),
                 expected=str(expected),
             )
 

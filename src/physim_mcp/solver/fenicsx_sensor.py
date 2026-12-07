@@ -1409,76 +1409,6 @@ class _MixedDomainRun:
                     return domain
         return None
 
-    def _bcs_by_field(self) -> dict[str, list[Any]]:
-        grouped: dict[str, list[Any]] = {}
-        for bc in self.bcs or ():
-            space = getattr(bc, "function_space", None)
-            if space is None:
-                continue
-            for name, candidate in self.spaces.items():
-                if _same_space(space, candidate):
-                    grouped.setdefault(name, []).append(bc)
-                    break
-        return grouped
-
-    def _dirichlet_reaction_fluxes(self) -> dict[str, float]:
-        """Exact discrete reaction flux through every essential boundary.
-
-        A Dirichlet BC constrains a dof instead of solving its row, so the
-        boundary exchange it represents is invisible to the weak-form fluxes.
-        At convergence every free row is zero, hence the residual summed over
-        the *constrained* rows equals the net exchange (with the outward-positive
-        convention ``delta_storage + dt*sum(flux) - dt*reaction == 0``).
-        """
-        grouped = self._bcs_by_field()
-        if not grouped:
-            return {}
-        fluxes: dict[str, float] = {}
-        for name, bcs in grouped.items():
-            space = self.spaces.get(name)
-            blocks = [
-                block
-                for block in self.bundle.residual_blocks
-                if block.unknown_name == name
-            ]
-            if space is None or not blocks:
-                continue
-            dofs: set[int] = set()
-            for bc in bcs:
-                dofs.update(int(dof) for dof in np.asarray(_bc_dofs(bc)).reshape(-1))
-            if not dofs:
-                continue
-            index_map = space.dofmap.index_map
-            n_local = int(index_map.size_local)
-            vector = dolfinx.fem.petsc.create_vector(space)
-            try:
-                with vector.localForm() as local:
-                    local.array[:] = 0.0
-                for block in blocks:
-                    for term in block.terms:
-                        dolfinx.fem.petsc.assemble_vector(
-                            vector,
-                            dolfinx.fem.form(
-                                term, entity_maps=list(self.entity_maps)
-                            ),
-                        )
-                vector.ghostUpdate(
-                    PETSc.InsertMode.ADD_VALUES, PETSc.ScatterMode.REVERSE
-                )
-                vector.ghostUpdate(
-                    PETSc.InsertMode.INSERT_VALUES, PETSc.ScatterMode.FORWARD
-                )
-                array = np.asarray(vector.array, dtype=float)
-                total = float(
-                    sum(array[dof] for dof in dofs if 0 <= dof < n_local)
-                )
-            finally:
-                vector.destroy()
-            total = float(self.comm.allreduce(total, op=MPI.SUM))
-            prefix = "thermal" if name == "T" else f"bulk_{name}"
-            fluxes[f"{prefix}_flux_dirichlet"] = -total
-        return fluxes
-
     def _conservation_values(self) -> dict[str, float]:
         values: dict[str, float] = {}
         for key, expr in (self.bundle.conservation_terms or {}).items():
@@ -1486,10 +1416,6 @@ class _MixedDomainRun:
                 values[key] = self._assemble(expr)
             except Exception as error:  # pragma: no cover - diagnostics only
                 self.warnings.append(f"conservation diagnostic {key!r} failed: {error}")
-        try:
-            values.update(self._dirichlet_reaction_fluxes())
-        except Exception as error:  # pragma: no cover - diagnostics only
-            self.warnings.append(f"Dirichlet reaction flux failed: {error}")
         if self.scalar_couplings:
             area = float(self.context.area_scale)
             thetas = self._theta_values()

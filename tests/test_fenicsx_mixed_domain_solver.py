@@ -1522,8 +1522,8 @@ def test_declared_units_are_converted_to_si_and_nested_gamma_max_is_collected(
 
     ok, issues, si = validate_spec(declared)
     assert ok, issues
-    assert si["D_A"] == pytest.approx(1.0e-6)
-    assert si["Gamma_max"] == pytest.approx(1.0e-6)
+    assert si["D_A"] == pytest.approx(1.0e-6, abs=0.0)
+    assert si["Gamma_max"] == pytest.approx(1.0e-6, abs=0.0)
     assert "Gamma_max" not in {parameter.name for parameter in declared.parameters}
 
     mesh = _build_mesh(tmp_path, declared, _one_d_geometry())
@@ -1805,7 +1805,7 @@ def test_observable_scaling_area_scale_is_consumed_by_the_solver(tmp_path):
     assert result.diagnostics["geometry"]["area_scale"] == pytest.approx(4.0e-6)
     # The Dirichlet value (c_left = 2) fills the closed slab: inventory = c*L*A.
     inventory = result.diagnostics["conservation_terms"]["bulk_c_A_inventory"]
-    assert inventory == pytest.approx(2.0 * L_X * 4.0e-6, rel=1.0e-6)
+    assert inventory == pytest.approx(2.0 * L_X * 4.0e-6, rel=1.0e-6, abs=0.0)
 
 
 def _parameter_bc_spec() -> ProjectSpec:
@@ -1906,6 +1906,9 @@ def _natural_bc_spec() -> ProjectSpec:
             ParameterDecl(name="D_A", value=1.0e-9, unit="m^2/s"),
             ParameterDecl(name="c_left", value=2.0, unit="mol/m^3"),
             ParameterDecl(name="J_out", value=1.0e-6, unit="mol/(m^2*s)"),
+            # Volumetric generation: a *nonzero* source proves the Dirichlet
+            # flux is the physical diffusive flux, not a residual-row artefact.
+            ParameterDecl(name="k_gen", value=3.0e-3, unit="mol/(m^3*s)"),
         ],
         subdomains=[SubdomainSpec(name="Slab", physical_tag=1)],
         boundaries=[
@@ -1921,6 +1924,15 @@ def _natural_bc_spec() -> ProjectSpec:
                 element_degree=1,
             )
         ],
+        rate_laws=[
+            RateLawSpec(
+                kind="bulk_source",
+                target_field="c_A",
+                domain_or_interface="Slab",
+                expr="k_gen",
+                unit="mol/(m^3*s)",
+            )
+        ],
         bcs=[
             BCSpec(field="c_A", boundary="Left", kind="dirichlet", expr="c_left"),
             BCSpec(field="c_A", boundary="Right", kind="neumann", expr="J_out"),
@@ -1933,29 +1945,50 @@ def _natural_bc_spec() -> ProjectSpec:
 def test_conservation_includes_declared_bc_fluxes_and_the_dirichlet_reaction(
     tmp_path,
 ):
-    """Natural BC fluxes and the essential-BC reaction flux close the mass balance.
+    """The essential-BC flux is the *physical* diffusive flux, source-independent.
 
-    Steady state with a Dirichlet inflow and a declared outward flux must give
-    ``sum(flux) == 0``: the discrete Dirichlet reaction flux is exactly minus the
-    Neumann flux, and the reported balance error is at round-off.
+    Steady 1D balance: ``-d/dx(D dc/dx) = k_gen`` with ``c(0) = c_left`` and an
+    outward flux ``J_out`` at ``x = L``.  The outward fluxes must sum to the
+    volumetric source, so ``flux_dirichlet + flux_neumann - reaction == 0``.
+    Summing the unconstrained residual over the Dirichlet rows would instead
+    still contain the ``k_gen`` source and could never close this identity.
     """
     spec = _natural_bc_spec()
     from physim_mcp.symbolic.pint_checker import validate_spec
 
     ok, issues, _ = validate_spec(spec)
     assert ok, issues
-    mesh = _build_mesh(tmp_path, spec, _one_d_geometry())
+    # The discrete P1 boundary flux is O(h) accurate, so build the slab at
+    # h = 1e-6 m (MESH_SIZE / 50) to close the identity well below one percent
+    # of the source; `_build_mesh` pins MESH_SIZE.
+    from physim_mcp.geometry.gmsh_native import build_native_geometry
+    from physim_mcp.mesh.mesher import generate_mesh
+
+    geometry = build_native_geometry(_one_d_geometry(), tmp_path / "geometry_refined")
+    mesh = generate_mesh(
+        tmp_path / "refined", spec, geometry, mesh_size=MESH_SIZE / 50.0
+    )
     result = _run(spec, mesh, tmp_path / "run")
     assert result.converged is True
     terms = result.diagnostics["conservation_terms"]
     area = 1.0e-6
-    assert terms["bulk_c_A_flux_bc1"] == pytest.approx(1.0e-6 * area, rel=1.0e-6)
-    assert terms["bulk_c_A_flux_dirichlet"] == pytest.approx(-1.0e-6 * area, rel=1.0e-6)
+    # J_out(0) = J_out(L) - k_gen*L = 1e-6 - 3e-6 = -2e-6 -> outward is +2e-6.
+    assert terms["bulk_c_A_flux_dirichlet_bc0"] == pytest.approx(
+        2.0e-6 * area, rel=2.0e-3, abs=0.0
+    )
+    assert terms["bulk_c_A_flux_bc1"] == pytest.approx(1.0e-6 * area, rel=1.0e-9, abs=0.0)
+    assert terms["bulk_c_A_reaction"] == pytest.approx(
+        3.0e-6 * area, rel=1.0e-9, abs=0.0
+    )
     assert result.diagnostics["conservation_has_dirichlet_bc"] == {"c_A": True}
-    # Every flux leaving through the natural BC enters through the essential one.
+    # Conservation: the essential + natural fluxes match the volumetric source.
+    # A residual-row sum would carry the k_gen source on the boundary row and
+    # could never satisfy this identity.
     assert (
-        terms["bulk_c_A_flux_bc1"] + terms["bulk_c_A_flux_dirichlet"]
-    ) == pytest.approx(0.0, abs=1.0e-18)
+        terms["bulk_c_A_flux_dirichlet_bc0"]
+        + terms["bulk_c_A_flux_bc1"]
+        - terms["bulk_c_A_reaction"]
+    ) == pytest.approx(0.0, abs=2.0e-14)
 
 
 @pytest.mark.parametrize(
