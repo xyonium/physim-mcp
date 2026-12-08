@@ -24,7 +24,7 @@ import {
   renderSweepPanel,
 } from "./charts";
 import { embeddedResources, liveResources } from "./loader";
-import { COLORMAP_NAMES, ViewerScene, colormapCss } from "./scene";
+import { COLORMAP_NAMES, ViewerScene, colormapCss, tagColorCss } from "./scene";
 import type { BundlePayload, ProbeInfo, ResourceSet } from "./types";
 
 interface ProjectInfo {
@@ -202,10 +202,10 @@ function shellHtml(options: RenderOptions, bundle: BundlePayload): string {
       <section class="viewer-panel" aria-label="Multi-mesh field viewer">
         <div class="viewer-toolbar">
           <label class="select-field grow"><span>Layer</span><select id="layer-select"></select></label>
-          <label class="toggle"><input type="checkbox" id="overlay-toggle" /><span>Surface overlay</span></label>
+          <label class="toggle" title="Overlay 1D/2D electrode or catalytic surface species (e.g. θ_Os) on top of the active bulk concentration field"><input type="checkbox" id="overlay-toggle" /><span>Surface overlay</span></label>
           <label class="select-field"><span>Colormap</span><select id="colormap-select">${colormapOptions}</select></label>
-          <label class="toggle"><input type="checkbox" id="wireframe-toggle" /><span>Wireframe</span></label>
-          <label class="toggle"><input type="checkbox" id="bctags-toggle" /><span>BC tags</span></label>
+          <label class="toggle" title="Show triangle mesh edges"><input type="checkbox" id="wireframe-toggle" /><span>Wireframe</span></label>
+          <label class="toggle" title="Overlay colour-coded subdomain/boundary/interface outlines and tag legend without hiding the concentration field"><input type="checkbox" id="bctags-toggle" /><span>BC tags</span></label>
           <button id="reset-view" class="btn btn-ghost" title="Reset camera">Reset view</button>
         </div>
         <div class="viewer-stage">
@@ -641,12 +641,18 @@ function showTagLegend(bundle: BundlePayload): void {
     for (const [name, tag] of names) {
       const item = document.createElement("span");
       item.className = "tag-chip";
-      item.textContent = `${name} · ${tag}`;
+      const swatch = document.createElement("span");
+      swatch.className = "tag-swatch";
+      swatch.style.background = tagColorCss(Number(tag));
+      const text = document.createElement("span");
+      text.textContent = `${name} · ${tag}`;
+      item.append(swatch, text);
       group.appendChild(item);
     }
     legend.appendChild(group);
   }
-  legend.hidden = legend.childElementCount === 0;
+  const bcToggle = document.getElementById("bctags-toggle") as HTMLInputElement | null;
+  legend.hidden = !bcToggle?.checked || legend.childElementCount === 0;
 }
 
 function showProbe(probe: ProbeInfo | null): void {

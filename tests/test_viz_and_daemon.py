@@ -1689,3 +1689,45 @@ def test_viewer_scene_renders_unlit_vertex_colors_and_switches_same_mesh_fields(
     assert "computeVertexNormals" in bundle_js
     assert "loadedFieldName" in bundle_js
 
+
+def test_bc_tags_and_surface_overlay_keep_field_gradient_and_hide_legend_by_default():
+    """Regression: BC tags must not hide the concentration heatmap, and #tag-legend starts hidden.
+
+    1. ``showTagLegend`` in ``main.ts`` must keep ``#tag-legend`` hidden while
+       ``#bctags-toggle`` is unchecked, and render colour swatches matching the
+       tag palette when toggled on.
+    2. ``updateColors`` in ``scene.ts`` must ALWAYS evaluate ``layer.values && layer.field``
+       for field layers even when ``this.bcTags`` is true, rendering subdomain/boundary
+       tags via a non-destructive ``tagOverlay`` so the concentration gradient and
+       transient animation remain visible underneath.
+    3. ``applyVisibility`` in ``scene.ts`` must only turn on a translucent triangle
+       host casing when the active layer is a ``surface_*`` layer, and ``line``
+       surface layers must include visible point markers so 1-D interfaces (e.g.
+       ``surface_EnzymeElectrodeInterface`` at ``y = 0``) are clearly visible.
+    """
+    from physim_mcp import viz as viz_package
+
+    package_dir = Path(viz_package.__file__).parent
+    scene_ts = (package_dir / "frontend" / "src" / "scene.ts").read_text(encoding="utf-8")
+    main_ts = (package_dir / "frontend" / "src" / "main.ts").read_text(encoding="utf-8")
+
+    # 1. #tag-legend is gated on #bctags-toggle.checked in showTagLegend
+    legend_block = main_ts[main_ts.index("function showTagLegend") : main_ts.index("function showProbe")]
+    assert "bctags-toggle" in legend_block, (
+        "showTagLegend must gate legend.hidden on #bctags-toggle.checked so the legend is not shown by default"
+    )
+    assert "tag-swatch" in legend_block
+
+    # 2. updateColors always colours field layers from layer.values and toggles tagOverlay
+    update_block = scene_ts[scene_ts.index("private updateColors(") : scene_ts.index("private applyTagColors(")]
+    assert update_block.index("if (layer.values && layer.field)") < update_block.index("applyTagColors"), (
+        "updateColors must evaluate field values first so BC tags never overwrite the concentration heatmap"
+    )
+    assert "tagOverlay" in scene_ts
+
+    # 3. Surface overlay casing only activates when activeIsSurface, and line layers include visible markers
+    vis_block = scene_ts[scene_ts.index("private applyVisibility(") : scene_ts.index("private layerFramePosition(")]
+    assert "activeIsSurface" in vis_block
+    assert "surfacePoints" in scene_ts or "PointsMaterial" in scene_ts[scene_ts.index('if (kind === "line")') : scene_ts.index('} else if (kind === "point")')]
+
+

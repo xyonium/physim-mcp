@@ -118,6 +118,31 @@ export function colormapCss(name: string): string {
   return `linear-gradient(90deg, ${gradient})`;
 }
 
+const TAG_PALETTE: Array<[number, number, number]> = [
+  [56, 189, 248],
+  [244, 114, 182],
+  [250, 204, 21],
+  [52, 211, 153],
+  [167, 139, 250],
+  [251, 146, 60],
+  [96, 165, 250],
+  [248, 113, 113],
+  [45, 212, 191],
+  [232, 121, 249],
+];
+
+export function tagColorRgb(tag: number): [number, number, number] {
+  const index = Math.abs(Math.trunc(tag) - 1) % TAG_PALETTE.length;
+  const [red, green, blue] = TAG_PALETTE[index];
+  return [red / 255, green / 255, blue / 255];
+}
+
+export function tagColorCss(tag: number): string {
+  const index = Math.abs(Math.trunc(tag) - 1) % TAG_PALETTE.length;
+  const [red, green, blue] = TAG_PALETTE[index];
+  return `rgb(${red} ${green} ${blue})`;
+}
+
 function isHiddenAlias(mesh: MeshRecord): boolean {
   return mesh.metadata?.hidden === true;
 }
@@ -144,6 +169,7 @@ interface Layer {
   tags: Uint32Array | null;
   geometry: THREE.BufferGeometry;
   object: THREE.Object3D;
+  tagOverlay: THREE.Group | null;
   material: THREE.Material & {
     opacity: number;
     transparent: boolean;
@@ -286,6 +312,9 @@ export class ViewerScene {
         }
         this.layers.set(meshId, layer);
         this.scene.add(layer.object);
+        if (layer.tagOverlay) {
+          this.scene.add(layer.tagOverlay);
+        }
       } catch (error) {
         this.options.onStatus?.(
           `Could not load layer ${meshLabel(meshId)}: ${(error as Error).message}`,
@@ -353,10 +382,27 @@ export class ViewerScene {
         toneMapped: false,
         transparent: true,
         opacity: 1,
+        depthTest: false,
         clippingPlanes: this.planes,
       });
       material = lineMaterial as Layer["material"];
-      object = new THREE.LineSegments(geometry, lineMaterial);
+      const lineSegments = new THREE.LineSegments(geometry, lineMaterial);
+      const surfacePoints = new THREE.Points(
+        geometry,
+        new THREE.PointsMaterial({
+          vertexColors: true,
+          toneMapped: false,
+          size: 6.5,
+          sizeAttenuation: false,
+          transparent: true,
+          opacity: 1,
+          depthTest: false,
+          clippingPlanes: this.planes,
+        }),
+      );
+      surfacePoints.renderOrder = 6;
+      lineSegments.add(surfacePoints);
+      object = lineSegments;
     } else if (kind === "point") {
       const pointMaterial = new THREE.PointsMaterial({
         vertexColors: true,
@@ -385,7 +431,8 @@ export class ViewerScene {
       object = new THREE.Mesh(geometry, meshMaterial);
     }
     object.visible = false;
-    object.renderOrder = kind === "triangle" ? 0 : 2;
+    object.renderOrder = kind === "triangle" ? 0 : 5;
+    const tagOverlay = this.buildTagOverlay(mesh, vertices, indices, tags, kind);
     const layer: Layer = {
       meshId,
       label: meshLabel(meshId),
@@ -401,6 +448,7 @@ export class ViewerScene {
       tags,
       geometry,
       object,
+      tagOverlay,
       material,
       colors,
       range: field?.value_range ?? [0, 1],
@@ -408,6 +456,143 @@ export class ViewerScene {
       tagColored: false,
     };
     return layer;
+  }
+
+  private buildTagOverlay(
+    mesh: MeshRecord,
+    vertices: Float32Array,
+    indices: Uint32Array,
+    tags: Uint32Array | null,
+    kind: Layer["kind"],
+  ): THREE.Group | null {
+    if (!tags || !tags.length || !indices.length) return null;
+    const group = new THREE.Group();
+    group.visible = false;
+    group.renderOrder = 4;
+
+    if (kind === "triangle") {
+      const nCells = Math.min(mesh.n_cells, Math.floor(indices.length / 3), tags.length);
+      if (nCells <= 0) return null;
+
+      // 1. Subtle 14% subdomain tint (unindexed per-triangle so adjacent domains never bleed)
+      const tintPositions = new Float32Array(nCells * 9);
+      const tintColors = new Float32Array(nCells * 9);
+      // 2. Crisp boundary and internal-interface edges
+      const edgeMap = new Map<string, { u: number; v: number; tags: number[] }>();
+
+      for (let cell = 0; cell < nCells; cell += 1) {
+        const tag = tags[cell] ?? 0;
+        const [r, g, b] = tagColorRgb(tag);
+        const i0 = indices[cell * 3];
+        const i1 = indices[cell * 3 + 1];
+        const i2 = indices[cell * 3 + 2];
+        const triVerts = [i0, i1, i2];
+        for (let corner = 0; corner < 3; corner += 1) {
+          const vIndex = triVerts[corner];
+          const base = cell * 9 + corner * 3;
+          tintPositions[base] = vertices[vIndex * 3] ?? 0;
+          tintPositions[base + 1] = vertices[vIndex * 3 + 1] ?? 0;
+          tintPositions[base + 2] = vertices[vIndex * 3 + 2] ?? 0;
+          tintColors[base] = r;
+          tintColors[base + 1] = g;
+          tintColors[base + 2] = b;
+        }
+        const pairs: Array<[number, number]> = [
+          [i0, i1],
+          [i1, i2],
+          [i2, i0],
+        ];
+        for (const [u, v] of pairs) {
+          const low = Math.min(u, v);
+          const high = Math.max(u, v);
+          const key = `${low}:${high}`;
+          const existing = edgeMap.get(key);
+          if (existing) {
+            existing.tags.push(tag);
+          } else {
+            edgeMap.set(key, { u: low, v: high, tags: [tag] });
+          }
+        }
+      }
+
+      const tintGeometry = new THREE.BufferGeometry();
+      tintGeometry.setAttribute("position", new THREE.BufferAttribute(tintPositions, 3));
+      tintGeometry.setAttribute("color", new THREE.BufferAttribute(tintColors, 3));
+      const tintMaterial = new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+        transparent: true,
+        opacity: 0.14,
+        depthWrite: false,
+        clippingPlanes: this.planes,
+      });
+      const tintMesh = new THREE.Mesh(tintGeometry, tintMaterial);
+      tintMesh.renderOrder = 3;
+      group.add(tintMesh);
+
+      const borderEdges: Array<{ u: number; v: number; tag: number }> = [];
+      for (const entry of edgeMap.values()) {
+        const isExterior = entry.tags.length === 1;
+        const isInterface = entry.tags.some((t) => t !== entry.tags[0]);
+        if (isExterior || isInterface) {
+          borderEdges.push({ u: entry.u, v: entry.v, tag: entry.tags[0] ?? 0 });
+        }
+      }
+
+      if (borderEdges.length) {
+        const linePositions = new Float32Array(borderEdges.length * 6);
+        const lineColors = new Float32Array(borderEdges.length * 6);
+        for (let idx = 0; idx < borderEdges.length; idx += 1) {
+          const { u, v, tag } = borderEdges[idx];
+          const [r, g, b] = tagColorRgb(tag);
+          const base = idx * 6;
+          linePositions[base] = vertices[u * 3] ?? 0;
+          linePositions[base + 1] = vertices[u * 3 + 1] ?? 0;
+          linePositions[base + 2] = vertices[u * 3 + 2] ?? 0;
+          linePositions[base + 3] = vertices[v * 3] ?? 0;
+          linePositions[base + 4] = vertices[v * 3 + 1] ?? 0;
+          linePositions[base + 5] = vertices[v * 3 + 2] ?? 0;
+          lineColors[base] = r;
+          lineColors[base + 1] = g;
+          lineColors[base + 2] = b;
+          lineColors[base + 3] = r;
+          lineColors[base + 4] = g;
+          lineColors[base + 5] = b;
+        }
+        const lineGeometry = new THREE.BufferGeometry();
+        lineGeometry.setAttribute("position", new THREE.BufferAttribute(linePositions, 3));
+        lineGeometry.setAttribute("color", new THREE.BufferAttribute(lineColors, 3));
+        const lineMaterial = new THREE.LineBasicMaterial({
+          vertexColors: true,
+          toneMapped: false,
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+          clippingPlanes: this.planes,
+        });
+        const outline = new THREE.LineSegments(lineGeometry, lineMaterial);
+        outline.renderOrder = 4;
+        const outlineDots = new THREE.Points(
+          lineGeometry,
+          new THREE.PointsMaterial({
+            vertexColors: true,
+            toneMapped: false,
+            size: 4.0,
+            sizeAttenuation: false,
+            transparent: true,
+            opacity: 0.9,
+            depthTest: false,
+            clippingPlanes: this.planes,
+          }),
+        );
+        outlineDots.renderOrder = 4;
+        outline.add(outlineDots);
+        group.add(outline);
+      }
+      return group;
+    }
+    return null;
   }
 
   private computeBounds(): void {
@@ -557,7 +742,12 @@ export class ViewerScene {
 
   setBcTags(enabled: boolean): void {
     this.bcTags = enabled;
-    for (const layer of this.layers.values()) layer.tagColored = false;
+    for (const layer of this.layers.values()) {
+      layer.tagColored = false;
+      if (layer.tagOverlay) {
+        layer.tagOverlay.visible = enabled && layer.object.visible;
+      }
+    }
     this.updateColors(true);
     this.dirty = true;
   }
@@ -638,6 +828,13 @@ export class ViewerScene {
     for (const layer of this.layers.values()) {
       layer.geometry.dispose();
       layer.material.dispose();
+      if (layer.tagOverlay) {
+        layer.tagOverlay.traverse((child) => {
+          const meshChild = child as THREE.Mesh;
+          if (meshChild.geometry) meshChild.geometry.dispose();
+          if (meshChild.material) (meshChild.material as THREE.Material).dispose();
+        });
+      }
     }
     this.marker.geometry.dispose();
     (this.marker.material as THREE.Material).dispose();
@@ -649,16 +846,24 @@ export class ViewerScene {
   // -- internals --------------------------------------------------------
   private applyVisibility(): void {
     const active = this.activeMeshId;
+    const activeIsSurface = active?.startsWith("surface_") ?? false;
     const hasSurfaceOverlay = [...this.layers.keys()].some((meshId) =>
       meshId.startsWith("surface_"),
     );
+    const hostTriangleId =
+      this.layers.has("whole_domain")
+        ? "whole_domain"
+        : ([...this.layers.values()]
+            .filter((item) => item.kind === "triangle" && !item.meshId.startsWith("surface_"))
+            .sort((a, b) => b.mesh.n_vertices - a.mesh.n_vertices)[0]?.meshId ?? null);
+
     for (const layer of this.layers.values()) {
       const isActive = layer.meshId === active;
       const isSurface = layer.meshId.startsWith("surface_");
       let visible = isActive;
       if (!visible && this.overlay && isSurface) visible = true;
-      if (!visible && this.overlay && !isSurface && hasSurfaceOverlay) {
-        visible = layer.kind === "triangle";
+      if (!visible && (this.overlay || activeIsSurface) && activeIsSurface && hasSurfaceOverlay) {
+        visible = layer.kind === "triangle" && layer.meshId === hostTriangleId;
         layer.material.opacity = isSurface ? 0.95 : 0.22;
         layer.material.depthWrite = false;
       } else {
@@ -670,6 +875,9 @@ export class ViewerScene {
         layer.material.depthWrite = true;
       }
       layer.object.visible = visible;
+      if (layer.tagOverlay) {
+        layer.tagOverlay.visible = this.bcTags && visible;
+      }
     }
   }
 
@@ -701,12 +909,7 @@ export class ViewerScene {
     for (const layer of this.layers.values()) {
       if (!layer.object.visible && !force) continue;
       const colors = layer.colors;
-      if (this.bcTags && layer.tags && layer.tags.length) {
-        if (!layer.tagColored) {
-          this.applyTagColors(layer, colors, lut);
-          layer.tagColored = true;
-        }
-      } else if (layer.values && layer.field) {
+      if (layer.values && layer.field) {
         const nVertices = layer.mesh.n_vertices;
         const [low, high] = layer.range;
         const span = high - low || 1;
@@ -724,6 +927,11 @@ export class ViewerScene {
           colors[index * 3] = lut[lutIndex * 3];
           colors[index * 3 + 1] = lut[lutIndex * 3 + 1];
           colors[index * 3 + 2] = lut[lutIndex * 3 + 2];
+        }
+      } else if (this.bcTags && layer.tags && layer.tags.length) {
+        if (!layer.tagColored) {
+          this.applyTagColors(layer, colors, lut);
+          layer.tagColored = true;
         }
       } else {
         const nVertices = layer.mesh.n_vertices;
