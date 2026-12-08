@@ -385,6 +385,7 @@ function renderApp(bundle: BundlePayload, resources: ResourceSet, options: Rende
       loadingEl.style.display = "none";
       const slider = byId<HTMLInputElement>("timeline-range");
       slider.max = String(Math.max(scene.frameCount - 1, 0));
+      slider.value = String(scene.currentFrame);
       if (scene.frameCount <= 1) {
         slider.disabled = true;
         byId("play-button").setAttribute("disabled", "true");
@@ -483,6 +484,7 @@ function wireControls(
   const setPlaying = (value: boolean): void => {
     playing = value;
     scene.setPlaying(value);
+    slider.value = String(scene.currentFrame);
     playButton.textContent = value ? "⏸" : "▶";
     playButton.classList.toggle("active", value);
   };
@@ -501,6 +503,11 @@ function wireControls(
     if (!currentScene) return;
     if (playing) {
       slider.value = String(currentScene.currentFrame);
+      if (!currentScene.isPlaying) {
+        playing = false;
+        playButton.textContent = "▶";
+        playButton.classList.remove("active");
+      }
     }
   }, 90);
   const onKeyDown = (event: KeyboardEvent): void => {
@@ -512,9 +519,11 @@ function wireControls(
     } else if (event.code === "ArrowRight") {
       setPlaying(false);
       scene.setFrame(scene.currentFrame + 1);
+      slider.value = String(scene.currentFrame);
     } else if (event.code === "ArrowLeft") {
       setPlaying(false);
       scene.setFrame(scene.currentFrame - 1);
+      slider.value = String(scene.currentFrame);
     }
   };
   window.addEventListener("keydown", onKeyDown);

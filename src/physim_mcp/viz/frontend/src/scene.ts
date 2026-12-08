@@ -134,6 +134,8 @@ interface Layer {
   label: string;
   mesh: MeshRecord;
   field: FieldRecord | null;
+  loadedFieldName: string | null;
+  loadedDataPath: string | null;
   values: Float32Array | null;
   frameCount: number;
   times: number[];
@@ -212,7 +214,7 @@ export class ViewerScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
     this.renderer.localClippingEnabled = true;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
     this.renderer.domElement.classList.add("physim-canvas");
     this.renderer.domElement.setAttribute("aria-label", "Interactive multi-mesh simulation view");
     container.replaceChildren(this.renderer.domElement);
@@ -279,6 +281,9 @@ export class ViewerScene {
             : null;
         const field = this.bundle.fields.find((candidate) => candidate.mesh_id === meshId) ?? null;
         const layer = this.buildLayer(meshId, mesh, vertices, indices, tags, field);
+        if (field) {
+          await this.ensureFieldData(layer, field);
+        }
         this.layers.set(meshId, layer);
         this.scene.add(layer.object);
       } catch (error) {
@@ -303,6 +308,18 @@ export class ViewerScene {
       preferred && this.layers.has(preferred.meshId)
         ? preferred
         : { meshId: first, fieldName: this.layers.get(first)?.field?.name ?? null };
+    const activeLayer = this.layers.get(active.meshId);
+    const activeField = this.bundle.fields.find(
+      (candidate) =>
+        candidate.mesh_id === active.meshId && candidate.name === (active.fieldName ?? ""),
+    );
+    if (activeLayer && activeField) {
+      await this.ensureFieldData(activeLayer, activeField);
+    }
+    // Start transient runs on the final converged frame so the initial canvas
+    // immediately displays the spatial field gradient (at t = 0 many fields have
+    // a uniform initial condition). Clicking Play rewinds from the end to frame 0.
+    this.frame = Math.max(this.frameCount - 1, 0);
     await this.setActiveLayer(active.meshId, active.fieldName);
     this.emitTimeline();
     this.dirty = true;
@@ -321,15 +338,19 @@ export class ViewerScene {
     geometry.setIndex(new THREE.BufferAttribute(indices, 1));
     const colors = new Float32Array((vertices.length / 3) * 3);
     geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    geometry.computeBoundingSphere();
-
     const kind: Layer["kind"] =
       mesh.cell_type === "line" ? "line" : mesh.cell_type === "point" ? "point" : "triangle";
+    if (kind === "triangle") {
+      geometry.computeVertexNormals();
+    }
+    geometry.computeBoundingSphere();
+
     let material: Layer["material"];
     let object: THREE.Object3D;
     if (kind === "line") {
       const lineMaterial = new THREE.LineBasicMaterial({
         vertexColors: true,
+        toneMapped: false,
         transparent: true,
         opacity: 1,
         clippingPlanes: this.planes,
@@ -339,6 +360,7 @@ export class ViewerScene {
     } else if (kind === "point") {
       const pointMaterial = new THREE.PointsMaterial({
         vertexColors: true,
+        toneMapped: false,
         size: 0.02,
         sizeAttenuation: true,
         transparent: true,
@@ -348,11 +370,10 @@ export class ViewerScene {
       material = pointMaterial as Layer["material"];
       object = new THREE.Points(geometry, pointMaterial);
     } else {
-      const meshMaterial = new THREE.MeshStandardMaterial({
+      const meshMaterial = new THREE.MeshBasicMaterial({
         vertexColors: true,
         side: THREE.DoubleSide,
-        metalness: 0.08,
-        roughness: 0.62,
+        toneMapped: false,
         transparent: true,
         opacity: 1,
         clippingPlanes: this.planes,
@@ -370,6 +391,8 @@ export class ViewerScene {
       label: meshLabel(meshId),
       mesh,
       field,
+      loadedFieldName: null,
+      loadedDataPath: null,
       values: null,
       frameCount: 1,
       times: [],
@@ -477,7 +500,6 @@ export class ViewerScene {
       (candidate) => candidate.mesh_id === meshId && candidate.name === (fieldName ?? ""),
     );
     if (field) {
-      layer.field = field;
       await this.ensureFieldData(layer, field);
     }
     this.applyVisibility();
@@ -488,19 +510,31 @@ export class ViewerScene {
   }
 
   private async ensureFieldData(layer: Layer, field: FieldRecord): Promise<void> {
+    layer.field = field;
     if (!field.data) return;
-    if (layer.values && layer.field?.name === field.name) return;
+    if (
+      layer.values &&
+      layer.loadedFieldName === field.name &&
+      layer.loadedDataPath === field.data
+    ) {
+      layer.range = field.value_range ?? layer.range;
+      return;
+    }
     try {
       const flat = await this.resources.float32(field.data);
       const frameInfo = this.resources.fieldFrames(field);
       const nVertices = Math.max(layer.mesh.n_vertices, 1);
       const frameCount = Math.max(Math.round(flat.length / nVertices), 1);
       layer.values = flat;
+      layer.loadedFieldName = field.name;
+      layer.loadedDataPath = field.data;
       layer.frameCount = frameCount;
       layer.times = frameInfo?.times?.length ? frameInfo.times : field.times ?? [];
       layer.range = field.value_range ?? [0, 1];
     } catch (error) {
       layer.values = null;
+      layer.loadedFieldName = null;
+      layer.loadedDataPath = null;
       this.options.onStatus?.(`Field ${field.name} unavailable: ${(error as Error).message}`);
     }
   }
@@ -547,7 +581,20 @@ export class ViewerScene {
   }
 
   setPlaying(playing: boolean): void {
+    if (playing && this.frameCount > 1 && this.frame >= this.frameCount - 1) {
+      this.frame = 0;
+      this.updateColors();
+      this.emitColorbar();
+      this.dirty = true;
+    }
     this.playing = playing;
+    if (playing) {
+      this.clock.getDelta();
+    }
+  }
+
+  get isPlaying(): boolean {
+    return this.playing;
   }
 
   setSpeed(speed: number): void {

@@ -1633,3 +1633,59 @@ def test_sweep_with_one_point_keeps_the_baseline_hashes(tmp_path: Path):
     with pytest.raises(ManifestIncompleteError) as failure:
         build_viz_bundle(project_dir, run_id)
     assert "records no spec_hash" in str(failure.value)
+
+
+def test_viewer_scene_renders_unlit_vertex_colors_and_switches_same_mesh_fields():
+    """Regression: triangle meshes must not render black, and same-mesh field switches must reload data.
+
+    1. ``THREE.MeshStandardMaterial`` on a ``BufferGeometry`` without vertex
+       normals causes ``normalize(vec3(0, 0, 0))`` -> ``NaN`` in WebGL2 shaders,
+       turning the entire mesh (and wireframe) solid black across all frames.
+       ``buildLayer`` must compute vertex normals and use ``MeshBasicMaterial``
+       with ``vertexColors: true`` and ``toneMapped: false`` so scientific
+       colormaps render true to the colorbar.
+    2. ``setActiveLayer`` must not overwrite ``layer.field`` before
+       ``ensureFieldData`` checks whether the requested field buffer is already
+       loaded; otherwise switching from ``c_G`` to ``c_O2`` on the same mesh
+       silently keeps ``c_G``'s buffer and value range.
+    3. ``load()`` must pre-load default field data for all layers (so surface
+       overlays are colored immediately) and start on the final frame
+       (``frameCount - 1``) so a transient run with a uniform ``t = 0`` initial
+       condition opens on its spatial gradient and rewinds to frame 0 when
+       playback starts from the end.
+    """
+    from physim_mcp import viz as viz_package
+
+    package_dir = Path(viz_package.__file__).parent
+    scene_ts = (package_dir / "frontend" / "src" / "scene.ts").read_text(encoding="utf-8")
+
+    # 1. Geometry normals + unlit MeshBasicMaterial for true colormap rendering
+    assert "geometry.computeVertexNormals()" in scene_ts, (
+        "buildLayer must call geometry.computeVertexNormals()"
+    )
+    assert "MeshStandardMaterial" not in scene_ts, (
+        "triangle field layers must use unlit MeshBasicMaterial so colormaps are never blackened or washed out by lighting"
+    )
+    assert "new THREE.MeshBasicMaterial" in scene_ts
+
+    # 2. Same-mesh multi-field switching (e.g. c_G -> c_O2 on submesh_EnzymeOsLayer_P4VPMembrane)
+    assert "loadedFieldName" in scene_ts, (
+        "Layer must track loadedFieldName separately from layer.field so switching fields on the same mesh reloads the buffer"
+    )
+    assert "layer.loadedFieldName === field.name" in scene_ts
+
+    # 3. Preload all layers in load() and open transient runs on the final frame
+    load_block = scene_ts[scene_ts.index("async load(") : scene_ts.index("private buildLayer(")]
+    assert "ensureFieldData" in load_block, (
+        "load() must call ensureFieldData for non-active layers so surface overlays have field data"
+    )
+    assert "Math.max(this.frameCount - 1, 0)" in scene_ts
+
+    # 4. Built static bundle must reflect the fix
+    static_dir = package_dir / "static" / "assets"
+    bundle_js = next(iter(sorted(static_dir.glob("physim-viewer-*.js")))).read_text(
+        encoding="utf-8"
+    )
+    assert "computeVertexNormals" in bundle_js
+    assert "loadedFieldName" in bundle_js
+

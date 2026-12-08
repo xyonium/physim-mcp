@@ -79,8 +79,8 @@ CGM_L_ELEC = 5.0e-6  # carbon electrode slab (inert electron sink)
 CGM_L_ENZ = 15.0e-6  # EnzymeOsLayer: y in [0, 15] um
 CGM_L_P4VP = 25.0e-6  # P4VPMembrane: y in [15, 40] um
 CGM_MESH_SIZE = 1.5e-6
-CGM_T_END = 480.0
-CGM_DT = 30.0  # -> 17 stored frames for the timeline animation
+CGM_T_END = 240.0
+CGM_DT = 15.0  # -> 17 stored frames spanning the transient rise to steady state
 
 # --- project 2: the MOX gas sensor -----------------------------------------
 GAS_PROJECT_ID = "mox_gas_sensor_demo"
@@ -1194,7 +1194,10 @@ async def main() -> int:
     if len(runs) < 3:
         raise RuntimeError(f"the CGM project should expose 3 runs, got {runs}")
     index_html = snapshot["index_html"]
-    bundle_names = [name for name in ("physim-viewer-CkH0x35P.js", "style-9BEk3bP_.css") if name in index_html]
+    assets_dir = REPO_ROOT / "src/physim_mcp/viz/static/assets"
+    expected_js = next(iter(sorted(assets_dir.glob("physim-viewer-*.js")))).name
+    expected_css = next(iter(sorted(assets_dir.glob("style-*.css")))).name
+    bundle_names = [name for name in (expected_js, expected_css) if name in index_html]
     _log(
         f"[cgm] viewer health: {health.get('status')} revision={health.get('revision')}, "
         f"projects={sorted(projects)}, runs={runs}"
@@ -1205,11 +1208,12 @@ async def main() -> int:
     )
     if len(bundle_names) != 2:
         raise RuntimeError(f"the viewer index does not reference the fixed bundle: {bundle_names}")
-    shipped_css = (
-        REPO_ROOT / "src/physim_mcp/viz/static/assets/style-9BEk3bP_.css"
-    ).read_text(encoding="utf-8")
+    shipped_css = (assets_dir / expected_css).read_text(encoding="utf-8")
     if "[hidden]{display:none!important}" not in shipped_css.replace(" ", ""):
-        raise RuntimeError("the shipped style-9BEk3bP_.css lost the fixed [hidden] rule")
+        raise RuntimeError(f"the shipped {expected_css} lost the fixed [hidden] rule")
+    shipped_js = (assets_dir / expected_js).read_text(encoding="utf-8")
+    if "computeVertexNormals" not in shipped_js or "loadedFieldName" not in shipped_js:
+        raise RuntimeError(f"the shipped {expected_js} is missing the Three.js vertex color / field switch fix")
 
     summary["cgm"]["published"] = {
         "url": url,
